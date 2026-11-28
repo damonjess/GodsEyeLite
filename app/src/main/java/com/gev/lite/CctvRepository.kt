@@ -2,6 +2,8 @@ package com.gev.lite
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 
@@ -24,6 +26,16 @@ internal class CctvPack(
     val extraUrls: List<String> = emptyList(),
     /** Extra request headers a feed asks for (Digitraffic identifies clients). */
     val headers: Map<String, String> = emptyMap(),
+    /** Coarse globe region for the cameras browser: europe, na or apac. */
+    val region: String = "na",
+    /** traffic, scenic, weather or nature. */
+    val category: String = "traffic",
+    /** Where FLY TO lands for this pack. */
+    val centerLat: Double = 0.0,
+    val centerLon: Double = 0.0,
+    val flyHeightM: Int = 100_000,
+    /** Populated by a specialized repository instead of [loadPack]. */
+    val deferred: Boolean = false,
 )
 
 internal class RawCamera(
@@ -47,6 +59,13 @@ data class CctvCamera(
     val credit: String,
     /** Video URL for feeds that publish one (HLS or MP4). */
     val videoUrl: String? = null,
+    val region: String = "",
+    val category: String = "",
+    val centerLat: Double = lat,
+    val centerLon: Double = lon,
+    val flyHeightM: Int = 2_500,
+    /** Detail page used for lazy live-stream token resolution. */
+    val pageUrl: String? = null,
 )
 
 /**
@@ -62,7 +81,8 @@ data class CctvCamera(
 class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android)") {
 
     companion object {
-        private const val TIMEOUT_MS = 20_000
+        /** A slow overseas catalog must not hold the whole startup hostage. */
+        private const val TIMEOUT_MS = 12_000
 
         /**
          * NSW's image host answers non-browser clients with an HTML placeholder
@@ -94,6 +114,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                     "?%24where=camera_status%3D%27TURNED_ON%27&%24limit=1000&%24order=camera_id",
                 cap = 900,
                 parse = ::parseAustin,
+                region = "na",
+                category = "traffic",
+                centerLat = 30.267,
+                centerLon = -97.743,
+                flyHeightM = 45_000,
             ),
             CctvPack(
                 key = "calgary",
@@ -102,6 +127,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://data.calgary.ca/resource/k7p9-kppz.json?%24limit=1000",
                 cap = 400,
                 parse = ::parseCalgary,
+                region = "na",
+                category = "traffic",
+                centerLat = 51.05,
+                centerLon = -114.07,
+                flyHeightM = 55_000,
             ),
             CctvPack(
                 key = "wsdot",
@@ -113,6 +143,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 // only a few thousand pins.
                 cap = 1800,
                 parse = ::parseWsdot,
+                region = "na",
+                category = "traffic",
+                centerLat = 47.4,
+                centerLon = -120.5,
+                flyHeightM = 380_000,
             ),
             CctvPack(
                 key = "tfl",
@@ -121,6 +156,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://api.tfl.gov.uk/Place/Type/JamCam",
                 cap = 900,
                 parse = ::parseTfl,
+                region = "europe",
+                category = "traffic",
+                centerLat = 51.507,
+                centerLon = -0.128,
+                flyHeightM = 35_000,
             ),
             CctvPack(
                 key = "finland",
@@ -130,6 +170,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 cap = 2300,
                 parse = ::parseFinland,
                 headers = mapOf("Digitraffic-User" to "gods-eye-lite"),
+                region = "europe",
+                category = "weather",
+                centerLat = 63.5,
+                centerLon = 26.0,
+                flyHeightM = 1_000_000,
             ),
             CctvPack(
                 key = "norway",
@@ -138,6 +183,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://ogckart-sn1.atlas.vegvesen.no/ogc/features/v1/collections/datex_3_1:CctvSimple/items?limit=2000",
                 cap = 900,
                 parse = ::parseNorway,
+                region = "europe",
+                category = "weather",
+                centerLat = 61.0,
+                centerLon = 9.0,
+                flyHeightM = 900_000,
             ),
             CctvPack(
                 key = "hongkong",
@@ -146,6 +196,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://static.data.gov.hk/td/traffic-snapshot-images/code/Traffic_Camera_Locations_En.xml",
                 cap = 1100,
                 parse = ::parseHongKong,
+                region = "apac",
+                category = "traffic",
+                centerLat = 22.35,
+                centerLon = 114.15,
+                flyHeightM = 30_000,
             ),
             CctvPack(
                 key = "drivebc",
@@ -154,6 +209,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://www.drivebc.ca/api/webcams/",
                 cap = 1100,
                 parse = ::parseDriveBc,
+                region = "na",
+                category = "weather",
+                centerLat = 53.5,
+                centerLon = -124.0,
+                flyHeightM = 900_000,
             ),
             CctvPack(
                 key = "nsw",
@@ -162,6 +222,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://data.livetraffic.com/cameras/traffic-cam.json",
                 cap = 300,
                 parse = ::parseNsw,
+                region = "apac",
+                category = "traffic",
+                centerLat = -32.5,
+                centerLon = 146.5,
+                flyHeightM = 900_000,
             ),
             CctvPack(
                 key = "a22",
@@ -170,6 +235,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://tourism.api.opendatahub.com/v1/WebcamInfo?source=a22&pagesize=100",
                 cap = 20,
                 parse = ::parseA22,
+                region = "europe",
+                category = "traffic",
+                centerLat = 46.5,
+                centerLon = 11.3,
+                flyHeightM = 120_000,
             ),
             CctvPack(
                 key = "deldot",
@@ -178,6 +248,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 url = "https://tmc.deldot.gov/json/videocamera.json",
                 cap = 400,
                 parse = ::parseDelDOT,
+                region = "na",
+                category = "traffic",
+                centerLat = 39.0,
+                centerLon = -75.5,
+                flyHeightM = 80_000,
             ),
             CctvPack(
                 key = "california",
@@ -190,6 +265,104 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 cap = 3500,
                 parse = ::parseCaltrans,
                 extraUrls = CALTRANS_URLS.drop(1),
+                region = "na",
+                category = "traffic",
+                centerLat = 37.2,
+                centerLon = -119.5,
+                flyHeightM = 800_000,
+            ),
+            CctvPack(
+                key = "odh",
+                label = "South Tyrol",
+                credit = "South Tyrol webcams via Open Data Hub / NOI Techpark (CC0); A22 excluded",
+                url = "https://tourism.api.opendatahub.com/v1/WebcamInfo?pagesize=500&active=true",
+                cap = 600,
+                parse = ::parseOdh,
+                region = "europe",
+                category = "scenic",
+                centerLat = 46.6,
+                centerLon = 11.35,
+                flyHeightM = 180_000,
+            ),
+            CctvPack(
+                key = "iceland",
+                label = "Iceland",
+                credit = "Vegagerdin - Icelandic Road and Coastal Administration",
+                url = "https://gagnaveita.vegagerdin.is/api/vefmyndavelar2014_1",
+                cap = 600,
+                parse = ::parseIceland,
+                region = "europe",
+                category = "weather",
+                centerLat = 64.9,
+                centerLon = -18.6,
+                flyHeightM = 700_000,
+            ),
+            CctvPack(
+                key = "singapore",
+                label = "Singapore",
+                credit = "Singapore Land Transport Authority via data.gov.sg - Singapore Open Data Licence v1.0",
+                url = "https://api.data.gov.sg/v1/transport/traffic-images",
+                cap = 20,
+                parse = ::parseSingapore,
+                region = "apac",
+                category = "traffic",
+                centerLat = 1.35,
+                centerLon = 103.82,
+                flyHeightM = 30_000,
+            ),
+            CctvPack(
+                key = "nzta",
+                label = "New Zealand",
+                credit = "Waka Kotahi NZ Transport Agency traffic cameras (CC BY 4.0)",
+                url = "https://www.trafficnz.info/service/traffic/rest/4/cameras/all",
+                cap = 400,
+                parse = ::parseNzta,
+                region = "apac",
+                category = "traffic",
+                centerLat = -41.2,
+                centerLon = 173.0,
+                flyHeightM = 1_100_000,
+            ),
+            CctvPack(
+                key = "oregon",
+                label = "Oregon",
+                credit = "Oregon Department of Transportation - TripCheck",
+                url = "https://tripcheck.com/Scripts/map/data/cctvinventory.js",
+                cap = 1_400,
+                parse = ::parseOregon,
+                region = "na",
+                category = "traffic",
+                centerLat = 43.9,
+                centerLon = -120.6,
+                flyHeightM = 600_000,
+            ),
+            CctvPack(
+                key = "usgs",
+                label = "US Volcanoes",
+                credit = "USGS Volcano Hazards Program Ashcam (public domain)",
+                url = "https://volcview.wr.usgs.gov/ashcam-api/webcamApi/webcams",
+                cap = 350,
+                parse = ::parseUsgs,
+                region = "na",
+                category = "nature",
+                centerLat = 44.0,
+                centerLon = -121.5,
+                flyHeightM = 1_800_000,
+            ),
+            CctvPack(
+                key = "skyline",
+                label = "SkylineWebcams",
+                credit = "SkylineWebcams (skylinewebcams.com)" +
+                    " - live views provided by the camera owners",
+                url = "https://www.skylinewebcams.com/en/top-live-cams.html",
+                cap = 200,
+                parse = { emptyList() },
+                region = "world",
+                category = "scenic",
+                centerLat = 20.0,
+                centerLon = 0.0,
+                flyHeightM = 1_500_000,
+                deferred = true,
             ),
         )
 
@@ -415,6 +588,198 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
             return out
         }
 
+        /**
+         * South Tyrol's tourism webcams. The A22 motorway feed is a separate
+         * pack, so its rows are excluded here even though the catalog API
+         * returns them in the same page. Only feratel thumbnails are kept:
+         * they are the one image host verified over HTTPS (the idm host serves
+         * a certificate Android rejects).
+         */
+        internal fun parseOdh(body: String): List<RawCamera> {
+            val items = JSONObject(body).optJSONArray("Items") ?: return emptyList()
+            val out = ArrayList<RawCamera>(items.length())
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                if (!item.optBoolean("Active", true)) continue
+                val source = item.optString("Source").ifBlank {
+                    item.optJSONObject("_Meta")?.optString("Source").orEmpty()
+                }
+                if (source == "a22") continue
+                val point = item.optJSONObject("GpsPoints")?.optJSONObject("position")
+                    ?: item.optJSONArray("GpsInfo")?.optJSONObject(0)
+                    ?: continue
+                val lat = point.optDouble("Latitude", Double.NaN)
+                val lon = point.optDouble("Longitude", Double.NaN)
+                if (!lat.isFinite() || !lon.isFinite()) continue
+                val image = odhImage(item) ?: continue
+                val id = item.optString("Id").ifBlank { "odh-${i + 1}" }
+                out += RawCamera("odh:$id", odhName(item), lat, lon, image)
+            }
+            return out
+        }
+
+        /** Iceland's Ring Road and highland camera catalog. */
+        internal fun parseIceland(body: String): List<RawCamera> {
+            val rows = JSONArray(body)
+            val out = ArrayList<RawCamera>(rows.length())
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: continue
+                val image = httpsUrl(row.optString("Slod")) ?: continue
+                val lat = row.optDouble("Breidd", Double.NaN)
+                val lon = row.optDouble("Lengd", Double.NaN)
+                if (!lat.isFinite() || !lon.isFinite()) continue
+                val place = row.optString("Myndavel").trim()
+                val road = row.optString("Vegheiti").trim()
+                val view = row.optString("Skyring").trim()
+                val name = when {
+                    place.isNotBlank() && view.isNotBlank() && view != place -> "$place - $view"
+                    place.isNotBlank() && road.isNotBlank() -> "$place ($road)"
+                    place.isNotBlank() -> place
+                    view.isNotBlank() -> view
+                    road.isNotBlank() -> road
+                    else -> "Iceland camera ${i + 1}"
+                }
+                // One station number covers several viewing directions, each
+                // with its own still. The image filename is the unique key.
+                val station = row.optString("Maelist_nr").ifBlank { "ice-${i + 1}" }
+                val file = image.substringAfterLast('/').substringBefore('?')
+                val id = if (file.isBlank()) "iceland:$station" else "iceland:$station:$file"
+                out += RawCamera(id, name, lat, lon, image)
+            }
+            return out
+        }
+
+        /** LTA's live traffic-image snapshot, which returns raw JPEG bytes. */
+        internal fun parseSingapore(body: String): List<RawCamera> {
+            val items = JSONObject(body).optJSONArray("items") ?: return emptyList()
+            val out = ArrayList<RawCamera>(8)
+            for (i in 0 until items.length()) {
+                val cameras = items.optJSONObject(i)?.optJSONArray("cameras") ?: continue
+                for (j in 0 until cameras.length()) {
+                    val camera = cameras.optJSONObject(j) ?: continue
+                    val id = camera.optString("camera_id").ifBlank { "sg-${j + 1}" }
+                    val image = httpsUrl(camera.optString("image")) ?: continue
+                    val location = camera.optJSONObject("location") ?: continue
+                    val lat = location.optDouble("latitude", Double.NaN)
+                    val lon = location.optDouble("longitude", Double.NaN)
+                    if (!lat.isFinite() || !lon.isFinite()) continue
+                    out += RawCamera(
+                        "singapore:$id",
+                        "Singapore camera $id",
+                        lat,
+                        lon,
+                        image,
+                    )
+                }
+            }
+            return out
+        }
+
+        /** Waka Kotahi's nationwide XML catalog; image paths are host-relative. */
+        internal fun parseNzta(body: String): List<RawCamera> {
+            val out = ArrayList<RawCamera>(320)
+            for (block in Regex("<camera>([\\s\\S]*?)</camera>").findAll(body)) {
+                val xml = block.groupValues[1]
+                if (xmlTag(xml, "offline")?.equals("true", ignoreCase = true) == true) continue
+                val id = xmlTag(xml, "id") ?: continue
+                val lat = xmlTag(xml, "latitude")?.toDoubleOrNull() ?: continue
+                val lon = xmlTag(xml, "longitude")?.toDoubleOrNull() ?: continue
+                if (!lat.isFinite() || !lon.isFinite()) continue
+                val path = xmlTag(xml, "imageUrl") ?: continue
+                val image = httpsUrl(
+                    if (path.startsWith("/")) "https://www.trafficnz.info$path" else path,
+                ) ?: continue
+                val name = xmlTag(xml, "name") ?: "NZTA camera $id"
+                out += RawCamera("nzta:$id", name, lat, lon, image)
+            }
+            return out
+        }
+
+        /** ODOT TripCheck's ArcGIS camera inventory. */
+        internal fun parseOregon(body: String): List<RawCamera> {
+            val features = JSONObject(body).optJSONArray("features") ?: return emptyList()
+            val out = ArrayList<RawCamera>(features.length())
+            for (i in 0 until features.length()) {
+                val feature = features.optJSONObject(i) ?: continue
+                val attrs = feature.optJSONObject("attributes") ?: continue
+                val lat = attrs.optDouble("latitude", Double.NaN)
+                val lon = attrs.optDouble("longitude", Double.NaN)
+                if (!lat.isFinite() || !lon.isFinite()) continue
+                val filename = attrs.optString("filename").trim()
+                if (filename.isBlank()) continue
+                val image = httpsUrl("https://tripcheck.com/RoadCams/cams/$filename") ?: continue
+                val cameraId = attrs.optString("cameraId").ifBlank { "or-${i + 1}" }
+                // A handful of cameras publish two current images (different
+                // image ids); keep both rather than silently overwriting one.
+                val imageId = attrs.optString("publishedImageId").ifBlank { filename }
+                val name = attrs.optString("title").trim().ifBlank { "Oregon camera $cameraId" }
+                out += RawCamera("oregon:$cameraId:$imageId", name, lat, lon, image)
+            }
+            return out
+        }
+
+        /** USGS Ashcam webcams for Kilauea, Mauna Loa, St Helens, Yellowstone and Alaska. */
+        internal fun parseUsgs(body: String): List<RawCamera> {
+            val webcams = JSONObject(body).optJSONArray("webcams") ?: return emptyList()
+            val out = ArrayList<RawCamera>(webcams.length())
+            for (i in 0 until webcams.length()) {
+                val cam = webcams.optJSONObject(i) ?: continue
+                val hasImages = cam.optString("hasImages").equals("Y", ignoreCase = true) ||
+                    cam.optBoolean("hasImages", false)
+                if (!hasImages) continue
+                val image = httpsUrl(cam.optString("currentImageUrl")) ?: continue
+                val lat = cam.optDouble("latitude", Double.NaN)
+                val lon = cam.optDouble("longitude", Double.NaN)
+                // Some USGS rows have hasImages=Y but no position (0,0); they
+                // would otherwise become pins in the Gulf of Guinea.
+                if (!lat.isFinite() || !lon.isFinite() || (lat == 0.0 && lon == 0.0)) continue
+                val code = cam.optString("webcamCode").ifBlank { "usgs-${i + 1}" }
+                val name = cam.optString("webcamName").trim().ifBlank { "USGS $code" }
+                out += RawCamera("usgs:$code", name, lat, lon, image)
+            }
+            return out
+        }
+
+        private fun odhImage(item: JSONObject): String? {
+            val source = item.optString("Source")
+            val direct = httpsUrl(item.optString("Webcamurl"))
+            if (source != "feratel" && direct != null &&
+                Regex("\\.(jpe?g|png)(\\?|$)", RegexOption.IGNORE_CASE).containsMatchIn(direct)
+            ) {
+                if (direct.startsWith("https://wtvthmb.feratel.com/")) return direct
+            }
+            val gallery = item.optJSONArray("ImageGallery") ?: return null
+            for (i in 0 until gallery.length()) {
+                val candidate = httpsUrl(gallery.optJSONObject(i)?.optString("ImageUrl").orEmpty())
+                    ?: continue
+                if (candidate.startsWith("https://wtvthmb.feratel.com/")) return candidate
+            }
+            return null
+        }
+
+        private fun odhName(item: JSONObject): String {
+            val names = item.optJSONObject("Webcamname")
+            for (key in listOf("en", "de", "it")) {
+                val value = names?.optString(key).orEmpty().trim()
+                if (value.isNotBlank()) return value
+            }
+            val detail = item.optJSONObject("Detail")
+            for (key in listOf("en", "de", "it")) {
+                val value = detail?.optJSONObject(key)?.optString("Title").orEmpty().trim()
+                if (value.isNotBlank()) return value
+            }
+            return item.optString("Shortname").trim().ifBlank { "South Tyrol webcam" }
+        }
+
+        /** Accepts only https URLs; plain http is upgraded because the page is https. */
+        private fun httpsUrl(raw: String): String? {
+            var url = raw.trim()
+            if (url.isBlank()) return null
+            if (url.startsWith("//")) url = "https:$url"
+            if (url.startsWith("http://")) url = "https://" + url.removePrefix("http://")
+            return url.takeIf { it.startsWith("https://") }
+        }
+
         private fun parseDelDOT(body: String): List<RawCamera> {
             val rows = JSONObject(body).optJSONArray("videoCameras") ?: return emptyList()
             val out = ArrayList<RawCamera>(rows.length())
@@ -568,7 +933,9 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
             connection.readTimeout = TIMEOUT_MS
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("User-Agent", userAgent)
-            connection.setRequestProperty("Accept", "application/json")
+            // Oregon serves its catalog as JavaScript and answers 406 to a
+            // strict application/json Accept; the other feeds are JSON/XML.
+            connection.setRequestProperty("Accept", "*/*")
             // Digitraffic refuses clients that do not accept gzip (HTTP 406),
             // and the large catalogs compress to a fraction of their size.
             connection.setRequestProperty("Accept-Encoding", "gzip")
@@ -605,15 +972,32 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
      * the worker pool keeps a dead host to its own timeout. A failing pack is
      * skipped rather than failing the whole load.
      */
-    fun loadAll(): List<CctvCamera> {
-        val pool = Executors.newFixedThreadPool(minOf(6, PACKS.size))
+    internal fun loadAll(
+        onPack: ((CctvPack, List<CctvCamera>) -> Unit)? = null,
+    ): List<CctvCamera> {
+        // Eight workers let Europe, Asia-Pacific and North America load at the
+        // same time; the 12 s socket timeout bounds a dead host. Completion
+        // order, rather than catalog order, is what lets the WebView show
+        // cameras while slower countries are still downloading.
+        // Deferred packs (SkylineWebcams) are fetched by their own repository
+        // after the ordinary packs, so a first-run scrape cannot delay them.
+        val packs = PACKS.filterNot { it.deferred }
+        val pool = Executors.newFixedThreadPool(minOf(8, packs.size.coerceAtLeast(1)))
         return try {
-            val futures = PACKS.map { pack ->
-                pool.submit<List<CctvCamera>> { loadPack(pack) }
+            val completion = ExecutorCompletionService<Pair<CctvPack, List<CctvCamera>>>(pool)
+            packs.forEach { pack ->
+                completion.submit(Callable { pack to loadPack(pack) })
             }
-            futures.flatMap { future ->
-                runCatching { future.get() }.getOrDefault(emptyList())
+            val all = ArrayList<CctvCamera>()
+            repeat(packs.size) {
+                val result = runCatching { completion.take().get() }.getOrNull()
+                    ?: return@repeat
+                val (pack, cameras) = result
+                all += cameras
+                // A UI callback must never turn one bad pack into a dead load.
+                onPack?.let { callback -> runCatching { callback(pack, cameras) } }
             }
+            all
         } finally {
             pool.shutdown()
         }
@@ -645,6 +1029,11 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
                 imageUrl = raw.imageUrl,
                 credit = pack.credit,
                 videoUrl = raw.videoUrl,
+                region = pack.region,
+                category = pack.category,
+                centerLat = raw.lat,
+                centerLon = raw.lon,
+                flyHeightM = 2_500,
             )
         }
     }

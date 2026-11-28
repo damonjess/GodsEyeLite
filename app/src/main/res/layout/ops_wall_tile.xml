@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FF050508"
+    android:clipChildren="true">
+
+    <!-- Image is the poster for both live and still feeds; the TextureView is
+         measured to the source aspect ratio and centred over it. -->
+    <ImageView
+        android:id="@+id/opsTileImage"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF050508"
+        android:contentDescription="@string/frame_loading"
+        android:scaleType="fitCenter" />
+
+    <com.gev.lite.AspectRatioTextureView
+        android:id="@+id/opsTileVideo"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/opsTileStatus"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|left"
+        android:layout_margin="6dp"
+        android:background="@drawable/ops_status_pill"
+        android:fontFamily="monospace"
+        android:paddingLeft="5dp"
+        android:paddingTop="2dp"
+        android:paddingRight="5dp"
+        android:paddingBottom="2dp"
+        android:text="@string/wall_loading"
+        android:textColor="#FF35E0C8"
+        android:textSize="8sp"
+        android:textStyle="bold" />
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|right"
+        android:layout_margin="4dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/opsTileRefresh"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/ops_tile_button"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingLeft="7dp"
+            android:paddingTop="2dp"
+            android:paddingRight="7dp"
+            android:paddingBottom="2dp"
+            android:text="↻"
+            android:textColor="#FFE8E8F0"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/opsTilePromote"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginLeft="3dp"
+            android:background="@drawable/ops_tile_button"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingLeft="7dp"
+            android:paddingTop="2dp"
+            android:paddingRight="7dp"
+            android:paddingBottom="2dp"
+            android:text="⤢"
+            android:textColor="#FFE8E8F0"
+            android:textSize="14sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/opsTileTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="@drawable/ops_tile_scrim"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:paddingLeft="7dp"
+        android:paddingTop="18dp"
+        android:paddingRight="7dp"
+        android:paddingBottom="5dp"
+        android:textColor="#FFF2F2F7"
+        android:textSize="10sp" />
+</FrameLayout>

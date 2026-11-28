@@ -31,6 +31,9 @@
     enabled: false,
     collection: null,
     labels: null,
+    shockwaves: null,
+    shockEntries: [],
+    lastPulseMs: 0,
     items: [],
     byId: new Map(),
     selectedId: null,
@@ -259,6 +262,7 @@
       if (!selected || !matches(selected)) clearSelection();
     }
     renderFilterUi();
+    tickShockwaves(performance.now());
     renderToggle();
   }
 
@@ -353,9 +357,85 @@
     clearSelection();
     if (state.collection) state.collection.removeAll();
     if (state.labels) state.labels.removeAll();
+    if (state.shockwaves) state.shockwaves.removeAll();
+    state.shockEntries = [];
     state.items = [];
     state.byId.clear();
     state.selectionLabel = null;
+  }
+
+  // ── Seismic shockwaves ─────────────────────────────────────────────────────
+
+  const PULSE_ANGLES = Array.from({ length: 29 }, (_, i) => (i / 28) * Math.PI * 2);
+  const EARTH_R_M = 6_371_000;
+
+  function ringPositions(latDeg, lonDeg, radiusM) {
+    const lat1 = Cesium.Math.toRadians(latDeg);
+    const lon1 = Cesium.Math.toRadians(lonDeg);
+    const ang = radiusM / EARTH_R_M;
+    const sinLat1 = Math.sin(lat1);
+    const cosLat1 = Math.cos(lat1);
+    const sinA = Math.sin(ang);
+    const cosA = Math.cos(ang);
+    const out = [];
+    for (let i = 0; i < PULSE_ANGLES.length; i++) {
+      const b = PULSE_ANGLES[i];
+      const lat2 = Math.asin(Math.max(-1, Math.min(1, sinLat1 * cosA + cosLat1 * sinA * Math.cos(b))));
+      const lon2 = lon1 + Math.atan2(Math.sin(b) * sinA * cosLat1, cosA - sinLat1 * Math.sin(lat2));
+      out.push(Cesium.Cartesian3.fromRadians(lon2, lat2, 1500));
+    }
+    return out;
+  }
+
+  function rebuildShockwaves() {
+    if (!state.shockwaves) return;
+    state.shockwaves.removeAll();
+    state.shockEntries = [];
+    const quakes = state.items
+      .filter((r) => r.kind === 'quake' && r.magnitude >= 4.0)
+      .sort((a, b) => b.magnitude - a.magnitude)
+      .slice(0, 15);
+
+    quakes.forEach((rec, idx) => {
+      const maxRadiusM = (75 + Math.max(0, rec.magnitude - 3.5) * 95) * 1000;
+      const baseColor = colorFor(rec);
+      const rings = [0, 0.5].map((phaseOffset) => ({
+        phaseOffset,
+        line: state.shockwaves.add({
+          positions: [],
+          width: rec.magnitude >= 5.5 ? 2.4 : 1.7,
+          show: false,
+          material: Cesium.Material.fromType('Color', {
+            color: baseColor.withAlpha(0.0),
+          }),
+        }),
+      }));
+      state.shockEntries.push({ rec, maxRadiusM, baseColor, seed: idx * 0.17, rings });
+    });
+  }
+
+  function tickShockwaves(now) {
+    if (!state.shockEntries.length) return;
+    const active = state.enabled && (state.filter === 'all' || state.filter === 'quake');
+    if (!active) {
+      for (const entry of state.shockEntries) {
+        for (const r of entry.rings) r.line.show = false;
+      }
+      return;
+    }
+    if (now - state.lastPulseMs < 75) return;
+    state.lastPulseMs = now;
+    const cycle = (now % 3400) / 3400;
+
+    for (const entry of state.shockEntries) {
+      for (const r of entry.rings) {
+        const p = (cycle + entry.seed + r.phaseOffset) % 1;
+        const radiusM = Math.max(8_000, p * entry.maxRadiusM);
+        r.line.positions = ringPositions(entry.rec.lat, entry.rec.lon, radiusM);
+        r.line.material.uniforms.color = entry.baseColor.withAlpha((1 - p) * 0.78);
+        r.line.show = true;
+      }
+    }
   }
 
   function setEvents(list) {
@@ -396,6 +476,7 @@
       state.items.push(rec);
       state.byId.set(rec.id, rec);
     }
+    rebuildShockwaves();
     state.loaded = true;
     setNote('');
     renderFilterUi();
@@ -442,6 +523,7 @@
       if (!state.loaded || Date.now() - state.lastRequestMs > CFG.refreshMs) request();
     }
     renderFilterUi();
+    tickShockwaves(performance.now());
     renderToggle();
   }
 
@@ -453,6 +535,8 @@
     state.enabled = !!row && row.getAttribute('aria-pressed') === 'true';
     state.collection = viewer.scene.primitives.add(new Cesium.BillboardCollection());
     state.labels = viewer.scene.primitives.add(new Cesium.LabelCollection());
+    state.shockwaves = viewer.scene.primitives.add(new Cesium.PolylineCollection());
+    viewer.scene.preRender.addEventListener(() => tickShockwaves(performance.now()));
     window.addEventListener('gev:dismissCards', (event) => {
       if (event.detail !== 'event') clearSelection();
     });
@@ -517,6 +601,36 @@
 
   window.GEVLite = window.GEVLite || {};
   window.GEVLite.setEvents = setEvents;
+  /** Read-only local event search used by the command panel. */
+  window.GEVLite.searchEvents = (q, limit = 4) => {
+    const needle = String(q || '').trim().toLowerCase();
+    if (needle.length < 2) return [];
+    const matches = [];
+    for (const rec of state.items) {
+      const values = [rec.title, rec.kind, rec.source].map((value) =>
+        String(value || '').toLowerCase(),
+      );
+      let rank = -1;
+      for (let i = 0; i < values.length; i++) {
+        const index = values[i].indexOf(needle);
+        if (index < 0) continue;
+        const score = index === 0 ? i : i + 9;
+        if (rank < 0 || score < rank) rank = score;
+      }
+      if (rank < 0) continue;
+      matches.push({ rec, rank });
+    }
+    matches.sort((a, b) => a.rank - b.rank);
+    const max = Math.max(1, Number(limit) || 4);
+    return matches.slice(0, max).map(({ rec }) => ({
+      id: rec.id,
+      title: rec.title,
+      kind: rec.kind,
+      source: rec.source,
+      lat: rec.lat,
+      lon: rec.lon,
+    }));
+  };
   window.GEVLite.eventsFailed = eventsFailed;
   window.GEVLite.setEventsEnabled = setEnabled;
   window.GEVLite.selectEvent = (id) => {

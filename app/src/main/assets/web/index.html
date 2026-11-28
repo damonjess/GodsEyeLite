@@ -35,14 +35,17 @@
            the camera-data attribution never disappears. -->
       <div id="hud">
         <div id="title">GOD'S EYE LITE</div>
-        <div id="packs"></div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
           <button id="reset">RESET VIEW</button>
           <button id="locate">LOCATE ME</button>
+          <button id="camerasBtn" aria-expanded="false" aria-controls="camerasPanel">
+            CAMERAS <span id="camerasBtnCount">0</span>
+          </button>
           <button id="layersBtn" aria-expanded="false" aria-controls="layersPanel">LAYERS</button>
           <button id="serviceWatchBtn" aria-expanded="false" aria-controls="serviceWatchPanel">
             SERVICE <span id="serviceWatchCount">0</span>
           </button>
+          <button id="searchBtn" aria-expanded="false" aria-controls="searchPanel">SEARCH</button>
         </div>
 
         <div id="layersPanel" hidden>
@@ -71,19 +74,26 @@
               <span class="layer-note" id="weatherStatus">OFF</span>
               <span class="layer-switch" aria-hidden="true"></span>
             </button>
+            <button class="layer-row" id="layerRadar" aria-pressed="false">
+              <span class="layer-name">RADAR</span>
+              <span class="layer-note" id="radarStatus">OFF</span>
+              <span class="layer-switch" aria-hidden="true"></span>
+            </button>
+            <button class="layer-row" id="layerShips" aria-pressed="false">
+              <span class="layer-name">SHIPS</span>
+              <span class="layer-note" id="shipsStatus">OFF</span>
+              <span class="layer-switch" aria-hidden="true"></span>
+            </button>
             <button class="layer-row" id="layerEvents" aria-pressed="false">
               <span class="layer-name">EVENTS</span>
               <span class="layer-note" id="eventsStatus">OFF</span>
               <span class="layer-switch" aria-hidden="true"></span>
             </button>
-          </div>
-          <div class="layers-group">
-            <div class="layers-title">CAMERA TYPE</div>
-            <div class="layer-seg" id="layerType" role="group" aria-label="Camera type">
-              <button data-type="all" class="on">ALL</button>
-              <button data-type="still">STILLS</button>
-              <button data-type="live">LIVE</button>
-            </div>
+            <button class="layer-row" id="layerAurora" aria-pressed="false">
+              <span class="layer-name">AURORA</span>
+              <span class="layer-note" id="auroraStatus">OFF</span>
+              <span class="layer-switch" aria-hidden="true"></span>
+            </button>
           </div>
           <div class="layers-group">
             <div class="layers-title">AIRCRAFT FILTER</div>
@@ -103,6 +113,16 @@
               autocomplete="off"
               spellcheck="false"
             />
+          </div>
+          <div class="layers-group" id="shipFilters" hidden>
+            <div class="layers-title">SHIP FILTER</div>
+            <div class="layer-seg" id="shipFilter" role="group" aria-label="Ship filter">
+              <button data-ship="all" class="on">ALL</button>
+              <button data-ship="cargo">CARGO</button>
+              <button data-ship="tanker">TANKER</button>
+              <button data-ship="pass">PASS</button>
+              <button data-ship="sar">SAR</button>
+            </div>
           </div>
           <div class="layers-group">
             <div class="layers-title">SATELLITE FILTER</div>
@@ -215,16 +235,108 @@
           </div>
         </div>
 
+        <div id="searchPanel" hidden>
+          <div class="layers-head">
+            <span>COMMAND SEARCH</span>
+            <button id="searchClose" aria-label="Close search">&times;</button>
+          </div>
+          <form id="searchForm" class="cs-form" autocomplete="off">
+            <input
+              id="cmdSearchInput"
+              type="search"
+              placeholder="PLACE, LAT/LON, CALLSIGN, SHIP, SAT"
+              aria-label="Command search"
+              spellcheck="false"
+              autocapitalize="off"
+            />
+            <button id="cmdSearchClear" type="button" aria-label="Clear search" hidden>&times;</button>
+            <button id="cmdSearchGo" type="submit">GO</button>
+          </form>
+          <div id="searchChips" class="cs-chips"></div>
+          <div id="searchResults" class="cs-results"></div>
+          <div id="searchStatus" class="cs-status" role="status" aria-live="polite"></div>
+        </div>
+
+        <!-- The camera browser replaces the old top chip wall. It is a sibling
+             of the other panels so only one is ever open. -->
+        <div id="camerasPanel" hidden>
+          <div class="cam-head">
+            <span class="cam-title">CAMERAS</span>
+            <span id="camCounter" class="cam-counter">0 / 0</span>
+            <button id="camRandom" type="button" title="Open a random visible live or scenic camera">
+              🎲 RANDOM
+            </button>
+            <button id="camWall" type="button" title="Open four cameras in the native Ops Wall">
+              ▦ WALL
+            </button>
+            <button id="camClose" type="button" aria-label="Close cameras">&times;</button>
+          </div>
+          <input
+            id="camFilterSearch"
+            class="cam-search"
+            type="search"
+            placeholder="NAME / ROAD / CITY / PACK"
+            aria-label="Search cameras"
+            autocomplete="off"
+            spellcheck="false"
+            autocapitalize="off"
+          />
+          <div id="camFeedPills" class="cam-pills" role="group" aria-label="Feed type">
+            <button type="button" data-feed="all" class="on" aria-pressed="true">ALL</button>
+            <button type="button" data-feed="live" aria-pressed="false">LIVE</button>
+            <button type="button" data-feed="still" aria-pressed="false">STILLS</button>
+            <button type="button" data-feed="fav" aria-pressed="false">FAV ★</button>
+          </div>
+          <div id="camCategoryPills" class="cam-pills" role="group" aria-label="Camera category">
+            <button type="button" data-category="all" class="on" aria-pressed="true">ALL</button>
+            <button type="button" data-category="traffic" aria-pressed="false">TRAFFIC</button>
+            <button type="button" data-category="scenic" aria-pressed="false">SCENIC</button>
+            <button type="button" data-category="weather" aria-pressed="false">WEATHER</button>
+            <button type="button" data-category="nature" aria-pressed="false">NATURE</button>
+          </div>
+          <div id="camRegionTabs" class="cam-regions" role="group" aria-label="Camera region">
+            <button type="button" data-region="world" class="on" aria-pressed="true">WORLD</button>
+            <button type="button" data-region="europe" aria-pressed="false">EUROPE</button>
+            <button type="button" data-region="na" aria-pressed="false">N. AMERICA</button>
+            <button type="button" data-region="apac" aria-pressed="false">ASIA-PAC</button>
+            <button type="button" data-region="near" aria-pressed="false">NEAR ME</button>
+          </div>
+          <div id="camNearControls" class="cam-near-controls" hidden>
+            <span id="camNearFrom">FROM MAP CENTRE</span>
+            <div id="camNearRadius" class="cam-pills" role="group" aria-label="Nearby radius">
+              <button type="button" data-km="25" aria-pressed="false">25 KM</button>
+              <button type="button" data-km="100" class="on" aria-pressed="true">100 KM</button>
+              <button type="button" data-km="500" aria-pressed="false">500 KM</button>
+            </div>
+          </div>
+          <div id="camQuickRow" class="cam-quick">
+            <button type="button" data-quick="all">ALL ON</button>
+            <button type="button" data-quick="none">NONE</button>
+            <button type="button" data-quick="live">LIVE ONLY</button>
+            <span id="camHint" class="cam-hint"></span>
+          </div>
+          <div id="camPackList" class="cam-pack-list"></div>
+          <div id="camNearList" class="cam-near-list" hidden></div>
+          <div class="cam-foot">Tap a row to open &middot; ★ saves favorites</div>
+        </div>
+
         <div id="hint">Tap a dot to open that camera</div>
       </div>
-      <!-- Imagery attribution comes from Cesium's own credit line; this names
-           the camera-data providers, whose licences require attribution. -->
-      <div id="credits">
-        Camera data: Austin &middot; Calgary &middot; WSDOT &middot; TfL &middot; Fintraffic &middot;
-        Statens vegvesen &middot; HK TD &middot; DriveBC &middot; NSW &middot; A22 &middot; DelDOT
-        &middot; Satellites: CelesTrak &middot; Events: USGS / NASA EONET
-        &middot; Weather: <a href="https://open-meteo.com/" data-weather-credit target="_blank" rel="noopener">Open-Meteo</a>
-      </div>
+    </div>
+
+    <!-- Imagery attribution comes from Cesium's own credit line; this names the
+         camera-data providers, whose licences require attribution. It sits
+         outside #overlay, docked in the bottom-right corner behind the CREDITS
+         pill, so the idle fade of #hud can never push it across the globe. -->
+    <button id="creditsBtn" type="button" aria-expanded="false" aria-controls="credits">
+      CREDITS
+    </button>
+    <div id="credits" hidden>
+      Camera data: <span id="creditsCamera">loading camera packs…</span>
+      &middot; Satellites: CelesTrak &middot; Events: USGS / NASA EONET
+      &middot; Weather: <a href="https://open-meteo.com/" data-weather-credit target="_blank" rel="noopener">Open-Meteo</a>
+      &middot; Search: Photon / Open-Meteo
+      &middot; Aurora: NOAA SWPC
     </div>
 
     <div id="boot">Loading globe…</div>
@@ -236,5 +348,10 @@
     <script src="weather.js"></script>
     <script src="events.js"></script>
     <script src="optics.js"></script>
+    <script src="radar.js"></script>
+    <script src="aurora.js"></script>
+    <script src="vessels.js"></script>
+    <script src="search.js"></script>
+    <script src="cameras.js"></script>
   </body>
 </html>

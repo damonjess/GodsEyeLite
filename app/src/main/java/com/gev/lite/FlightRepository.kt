@@ -59,7 +59,6 @@ internal class FlightRepository {
         private const val KT_TO_MS = 0.514444
         private const val FPM_TO_MS = 0.00508
 
-        private const val ADSB_LOL_URL = "https://api.adsb.lol/v2/point/%s/%s/%d"
         private const val ADSBDB_URL = "https://api.adsbdb.com/v0/aircraft/%s"
         private const val SERVICE_TIMEOUT_MS = 2_500
         private const val SERVICE_TTL_MS = 24 * 60 * 60 * 1000L
@@ -185,12 +184,16 @@ internal class FlightRepository {
         val latText = String.format(Locale.US, "%.4f", lat)
         val lonText = String.format(Locale.US, "%.4f", lon)
 
-        // Primary: adsb.lol (retry up to 2 times)
-        val adsbUrl = String.format(Locale.US, ADSB_LOL_URL, latText, lonText, radius)
-        for (attempt in 1..2) {
-            val body = httpGet(adsbUrl) ?: continue
+        // Primary + readsb-v2 mirror (same JSON schema, avoids OpenSky's strict anonymous 429s)
+        val pointEndpoints = listOf(
+            "https://api.adsb.lol/v2/point/%s/%s/%d",
+            "https://api.adsb.one/v2/point/%s/%s/%d",
+        )
+        for (template in pointEndpoints) {
+            val url = String.format(Locale.US, template, latText, lonText, radius)
+            val body = httpGet(url) ?: continue
             val parsed = runCatching { parse(body) }
-                .onFailure { android.util.Log.w(TAG, "parse failed for $adsbUrl: ${it.message}") }
+                .onFailure { android.util.Log.w(TAG, "parse failed for $url: ${it.message}") }
                 .getOrNull()
             if (!parsed.isNullOrEmpty()) return parsed
         }

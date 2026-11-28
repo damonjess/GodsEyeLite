@@ -10,7 +10,23 @@
     <string name="save">SAVE</string>
     <string name="cancel">CANCEL</string>
     <string name="reload_frame">RELOAD</string>
+    <string name="fav_save">☆ FAV</string>
+    <string name="fav_saved">★ SAVED</string>
+    <string name="skyline_resolving">Resolving live stream…</string>
+    <string name="skyline_unavailable">Live stream unavailable · showing poster</string>
     <string name="close">CLOSE</string>
+    <string name="fullscreen">FULL</string>
+    <string name="exit_fullscreen">EXIT FULL</string>
+    <string name="wall">+ WALL</string>
+    <string name="ops_wall">OPS WALL</string>
+    <string name="wall_favs">FAVS</string>
+    <string name="wall_random">RANDOM 4</string>
+    <string name="wall_near">NEAR</string>
+    <string name="wall_live">LIVE</string>
+    <string name="wall_still">STILL</string>
+    <string name="wall_loading">LOADING</string>
+    <string name="wall_offline">OFFLINE</string>
+    <string name="wall_no_feed">NO FEED</string>
     <string name="frame_loading">Loading frame…</string>
     <string name="frame_failed">Could not load this camera frame.</string>
 </resources>

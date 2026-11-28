@@ -195,5 +195,8 @@
   window.GEVLite.setOpticsMode = setMode;
   window.GEVLite.setReticleEnabled = setReticle;
   window.GEVLite.setSolarEnabled = setSolar;
+  // Lets the aurora card offer a real toggle instead of assuming the terminator
+  // lighting is still off after the LAYERS row was used.
+  window.GEVLite.isSolarEnabled = () => state.solarOn;
   wait();
 })();

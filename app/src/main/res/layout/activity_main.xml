@@ -6,6 +6,11 @@
   ON TOP of the WebView, which put them on top of the page's own HUD (the title,
   the pack chips and RESET VIEW also live in the top strip of the globe). Giving
   the bar its own row means the two top areas can never overlap.
+
+  The camera panel and the Ops Wall both live inside the content frame. The
+  camera panel normally sits at the bottom; fullscreen mode changes its layout
+  parameters in MainActivity, not its player, so entering/leaving fullscreen
+  never restarts the stream.
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
@@ -14,6 +19,7 @@
     android:orientation="vertical">
 
     <LinearLayout
+        android:id="@+id/statusBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="#FF0A0A0F"
@@ -31,7 +37,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:fontFamily="monospace"
-            android:maxLines="2"
+            android:maxLines="1"
             android:text="@string/status_loading"
             android:textColor="#FF35E0C8"
             android:textSize="11sp" />
@@ -137,8 +143,12 @@
                  No android:background on the TextureView: it throws on inflation
                  if given a background drawable. -->
             <FrameLayout
+                android:id="@+id/frameMedia"
                 android:layout_width="match_parent"
-                android:layout_height="240dp">
+                android:layout_height="240dp"
+                android:background="#FF000000"
+                android:clickable="true"
+                android:focusable="true">
 
                 <ImageView
                     android:id="@+id/frameImage"
@@ -148,11 +158,73 @@
                     android:contentDescription="@string/frame_loading"
                     android:scaleType="fitCenter" />
 
-                <TextureView
+                <com.gev.lite.AspectRatioTextureView
                     android:id="@+id/frameVideo"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
+                    android:layout_gravity="center"
                     android:visibility="gone" />
+
+                <!-- Fullscreen-only controls. Tapping the video toggles this
+                     scrim, leaving the feed completely unobstructed. -->
+                <LinearLayout
+                    android:id="@+id/fullscreenOverlay"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="bottom"
+                    android:background="#B3000000"
+                    android:orientation="vertical"
+                    android:paddingLeft="14dp"
+                    android:paddingTop="9dp"
+                    android:paddingRight="8dp"
+                    android:paddingBottom="9dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/fullscreenTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="#FFF2F2F7"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/fullReload"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:minWidth="0dp"
+                            android:text="@string/reload_frame"
+                            android:textSize="10sp" />
+
+                        <Button
+                            android:id="@+id/fullFav"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginLeft="5dp"
+                            android:layout_weight="1"
+                            android:minWidth="0dp"
+                            android:text="@string/fav_save"
+                            android:textSize="10sp" />
+
+                        <Button
+                            android:id="@+id/exitFull"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginLeft="5dp"
+                            android:layout_weight="1.25"
+                            android:minWidth="0dp"
+                            android:text="@string/exit_fullscreen"
+                            android:textSize="10sp" />
+                    </LinearLayout>
+                </LinearLayout>
             </FrameLayout>
 
             <TextView
@@ -172,6 +244,7 @@
                 android:textSize="10sp" />
 
             <LinearLayout
+                android:id="@+id/cameraActions"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
@@ -179,16 +252,186 @@
 
                 <Button
                     android:id="@+id/reloadFrame"
-                    android:layout_width="wrap_content"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:text="@string/reload_frame" />
+                    android:layout_weight="1"
+                    android:minWidth="0dp"
+                    android:text="@string/reload_frame"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/favFrame"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="4dp"
+                    android:layout_weight="1"
+                    android:minWidth="0dp"
+                    android:text="@string/fav_save"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/wallFrame"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="4dp"
+                    android:layout_weight="1"
+                    android:minWidth="0dp"
+                    android:text="@string/wall"
+                    android:textSize="10sp" />
+
+                <Button
+                    android:id="@+id/fullFrame"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="4dp"
+                    android:layout_weight="1"
+                    android:minWidth="0dp"
+                    android:text="@string/fullscreen"
+                    android:textSize="10sp" />
 
                 <Button
                     android:id="@+id/closeFrame"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="4dp"
+                    android:layout_weight="1"
+                    android:minWidth="0dp"
+                    android:text="@string/close"
+                    android:textSize="10sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Native four-up monitor. It is a sibling of the camera panel and
+             sits above it, so the web globe remains visible around it only if a
+             future change chooses to make the wall translucent. -->
+        <LinearLayout
+            android:id="@+id/opsWallPanel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#FF07070B"
+            android:clickable="true"
+            android:focusable="true"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#FF0A0A0F"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingLeft="12dp"
+                android:paddingTop="7dp"
+                android:paddingRight="8dp"
+                android:paddingBottom="7dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:fontFamily="monospace"
+                    android:text="@string/ops_wall"
+                    android:textColor="#FF35E0C8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/opsFavs"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginLeft="8dp"
-                    android:text="@string/close" />
+                    android:minWidth="0dp"
+                    android:paddingLeft="7dp"
+                    android:paddingRight="7dp"
+                    android:text="@string/wall_favs"
+                    android:textSize="9sp" />
+
+                <Button
+                    android:id="@+id/opsRandom"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="3dp"
+                    android:minWidth="0dp"
+                    android:paddingLeft="7dp"
+                    android:paddingRight="7dp"
+                    android:text="@string/wall_random"
+                    android:textSize="9sp" />
+
+                <Button
+                    android:id="@+id/opsNear"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="3dp"
+                    android:minWidth="0dp"
+                    android:paddingLeft="7dp"
+                    android:paddingRight="7dp"
+                    android:text="@string/wall_near"
+                    android:textSize="9sp" />
+
+                <Button
+                    android:id="@+id/opsClose"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="3dp"
+                    android:minWidth="0dp"
+                    android:paddingLeft="7dp"
+                    android:paddingRight="7dp"
+                    android:text="@string/close"
+                    android:textSize="9sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/opsRowTop"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:orientation="horizontal">
+
+                <FrameLayout
+                    android:id="@+id/opsSlot0"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1" />
+
+                <View
+                    android:layout_width="2dp"
+                    android:layout_height="match_parent"
+                    android:background="#FF07070B" />
+
+                <FrameLayout
+                    android:id="@+id/opsSlot1"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="2dp"
+                android:background="#FF07070B" />
+
+            <LinearLayout
+                android:id="@+id/opsRowBottom"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:orientation="horizontal">
+
+                <FrameLayout
+                    android:id="@+id/opsSlot2"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1" />
+
+                <View
+                    android:layout_width="2dp"
+                    android:layout_height="match_parent"
+                    android:background="#FF07070B" />
+
+                <FrameLayout
+                    android:id="@+id/opsSlot3"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1" />
             </LinearLayout>
         </LinearLayout>
     </FrameLayout>

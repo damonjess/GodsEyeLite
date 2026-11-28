@@ -40,11 +40,12 @@ body {
 }
 
 #hud.idle,
-#hud.idle #packs,
 #hud.idle #reset,
 #hud.idle #locate,
+#hud.idle #camerasBtn,
 #hud.idle #layersBtn,
-#hud.idle #serviceWatchBtn {
+#hud.idle #serviceWatchBtn,
+#hud.idle #searchBtn {
   opacity: 0;
   pointer-events: none;
 }
@@ -92,8 +93,10 @@ body {
 
 #reset,
 #locate,
+#camerasBtn,
 #layersBtn,
-#serviceWatchBtn {
+#serviceWatchBtn,
+#searchBtn {
   pointer-events: auto;
   margin-top: 8px;
   background: rgba(10, 10, 15, 0.8);
@@ -105,10 +108,26 @@ body {
   font-size: 10px;
 }
 
+#camerasBtn[aria-expanded="true"],
 #layersBtn[aria-expanded="true"],
-#serviceWatchBtn[aria-expanded="true"] {
+#serviceWatchBtn[aria-expanded="true"],
+#searchBtn[aria-expanded="true"] {
   border-color: #35e0c8;
   color: #e8e8f0;
+}
+
+#camerasBtn #camerasBtnCount {
+  color: #35e0c8;
+  font-weight: 700;
+}
+
+#camerasBtn.filtered {
+  border-color: #ffc24b;
+  color: #ffe3a3;
+}
+
+#camerasBtn.filtered #camerasBtnCount {
+  color: #ffc24b;
 }
 
 #serviceWatchBtn.has-service {
@@ -132,6 +151,12 @@ body {
   width: min(260px, calc(100vw - 24px));
   margin-top: 8px;
   padding: 9px 10px 10px;
+  /* Clears the Cesium credit strip on a 392x734 phone and stays scrollable
+     as more layer toggles are added. */
+  max-height: min(64vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   background: rgba(8, 10, 15, 0.94);
   border: 1px solid #35404f;
   border-radius: 8px;
@@ -141,6 +166,343 @@ body {
 
 #layersPanel[hidden] {
   display: none;
+}
+
+/* Camera browser. The capped height is deliberate: PANEL + Cesium's credit
+   strip must both fit on a 392x734 phone, with the pack list scrolling. */
+#camerasPanel {
+  box-sizing: border-box;
+  width: min(360px, calc(100vw - 24px));
+  margin-top: 8px;
+  padding: 9px 10px 8px;
+  max-height: min(64vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  background: rgba(8, 10, 15, 0.94);
+  border: 1px solid #35404f;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+}
+
+#camerasPanel[hidden] {
+  display: none;
+}
+
+.cam-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  position: sticky;
+  top: -9px;
+  z-index: 1;
+  padding: 2px 0 5px;
+  background: rgba(8, 10, 15, 0.98);
+}
+
+.cam-title {
+  color: #35e0c8;
+  font-family: monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+}
+
+.cam-counter {
+  flex: 1;
+  color: #9a9ab0;
+  font-family: monospace;
+  font-size: 9px;
+}
+
+#camRandom,
+#camWall,
+#camClose {
+  flex: none;
+  pointer-events: auto;
+  background: rgba(10, 10, 15, 0.8);
+  border: 1px solid #35404f;
+  border-radius: 4px;
+  color: #c8c8d8;
+  font-family: monospace;
+  font-size: 9px;
+  padding: 4px 6px;
+}
+
+#camRandom {
+  color: #ffc24b;
+}
+
+#camWall {
+  color: #63e6be;
+}
+
+#camClose {
+  border: 0;
+  background: none;
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.cam-search {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 2px 0 6px;
+  padding: 6px 8px;
+  background: rgba(4, 5, 9, 0.9);
+  border: 1px solid #35404f;
+  border-radius: 4px;
+  color: #e8e8f0;
+  font-family: monospace;
+  font-size: 10px;
+}
+
+.cam-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.cam-pills button {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 3px;
+  background: rgba(10, 10, 15, 0.8);
+  border: 1px solid #2b333f;
+  border-radius: 3px;
+  color: #8a8aa0;
+  font-family: monospace;
+  font-size: 8px;
+  letter-spacing: 0.2px;
+}
+
+.cam-pills button.on {
+  border-color: #35e0c8;
+  color: #e8e8f0;
+}
+
+.cam-pills button[data-feed="fav"].on {
+  border-color: #ffc24b;
+  color: #ffc24b;
+}
+
+.cam-regions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 5px;
+}
+
+.cam-regions button {
+  flex: 1 1 30%;
+  padding: 5px 3px;
+  background: rgba(10, 10, 15, 0.8);
+  border: 1px solid #2b333f;
+  border-radius: 3px;
+  color: #8a8aa0;
+  font-family: monospace;
+  font-size: 8px;
+}
+
+.cam-regions button.on {
+  border-color: #35e0c8;
+  color: #e8e8f0;
+  background: rgba(53, 224, 200, 0.08);
+}
+
+.cam-near-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.cam-near-controls[hidden] {
+  display: none;
+}
+
+#camNearFrom {
+  flex: 1;
+  color: #7a7a92;
+  font-family: monospace;
+  font-size: 8px;
+  letter-spacing: 0.3px;
+}
+
+#camNearRadius {
+  flex: 1.4;
+}
+
+#camNearRadius button {
+  font-size: 8px;
+}
+
+.cam-quick {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 6px 0 4px;
+  padding-top: 5px;
+  border-top: 1px solid #242b36;
+}
+
+.cam-quick button {
+  padding: 4px 5px;
+  background: rgba(10, 10, 15, 0.8);
+  border: 1px solid #2b333f;
+  border-radius: 3px;
+  color: #9a9ab0;
+  font-family: monospace;
+  font-size: 8px;
+}
+
+.cam-hint {
+  flex: 1;
+  text-align: right;
+  color: #6a6a80;
+  font-family: monospace;
+  font-size: 8px;
+}
+
+.cam-pack {
+  display: grid;
+  grid-template-columns: 8px 1fr auto;
+  gap: 5px 6px;
+  align-items: center;
+  padding: 6px 0;
+  border-top: 1px solid rgba(53, 64, 79, 0.45);
+}
+
+.cam-pack:first-child {
+  border-top: 0;
+}
+
+.cam-pack .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.cam-pack-name {
+  min-width: 0;
+  color: #d8d8e8;
+  font-family: monospace;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cam-pack-cat {
+  color: #7a7a92;
+  font-family: monospace;
+  font-size: 7.5px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
+.cam-pack-sub {
+  grid-column: 2 / 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #8a8aa0;
+  font-family: monospace;
+  font-size: 8px;
+}
+
+.cam-pack-actions {
+  display: flex;
+  gap: 3px;
+  margin-left: auto;
+}
+
+.cam-mini {
+  padding: 3px 5px;
+  background: rgba(10, 10, 15, 0.8);
+  border: 1px solid #2b333f;
+  border-radius: 3px;
+  color: #9a9ab0;
+  font-family: monospace;
+  font-size: 7.5px;
+}
+
+.cam-mini.fly {
+  color: #35e0c8;
+}
+
+.cam-switch {
+  width: 28px;
+  height: 16px;
+  border-radius: 9px;
+  border: 1px solid #35404f;
+  background: #151821;
+  position: relative;
+  flex: none;
+}
+
+.cam-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #6a6a80;
+  transition: transform 120ms ease, background 120ms ease;
+}
+
+.cam-switch.on {
+  border-color: #35e0c8;
+}
+
+.cam-switch.on::after {
+  transform: translateX(12px);
+  background: #35e0c8;
+}
+
+.cam-near-list[hidden] {
+  display: none;
+}
+
+.cam-near-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px 0;
+  border: 0;
+  border-top: 1px solid rgba(53, 64, 79, 0.45);
+  background: none;
+  color: #d8d8e8;
+  font-family: monospace;
+  font-size: 9px;
+}
+
+.cam-near-item:first-child {
+  border-top: 0;
+}
+
+.cam-near-item .cam-near-meta {
+  display: block;
+  margin-top: 2px;
+  color: #7a7a92;
+  font-size: 8px;
+}
+
+.cam-near-item .live {
+  color: #ff8f8f;
+}
+
+.cam-foot {
+  margin-top: 4px;
+  color: #5f5f75;
+  font-family: monospace;
+  font-size: 7.5px;
+  text-align: right;
 }
 
 #serviceWatchPanel {
@@ -464,9 +826,14 @@ body {
 }
 
 .layers-head {
+  position: sticky;
+  top: -9px;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  padding: 4px 0 6px;
+  background: rgba(8, 10, 15, 0.96);
   color: #35e0c8;
   font-family: monospace;
   font-size: 10px;
@@ -618,33 +985,59 @@ body {
   border-color: #35e0c8;
 }
 
-/* These two lines used to be #6a6a80 straight onto the globe. Measured against
+/* This used to be #6a6a80 straight onto the globe. Measured against
    street-level imagery that fell to 1.2–2.0:1 (unreadable); a dark backing and
-   lighter ink pin them near 7:1 whatever is behind them. */
-#hint,
-#credits {
+   lighter ink pin it near 7:1 whatever is behind it. */
+#hint {
   display: inline-block;
   background: rgba(8, 8, 12, 0.74);
   border-radius: 5px;
   padding: 3px 7px;
   color: #c8c8d8;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
-}
-
-#hint {
   margin-top: 8px;
   font-size: 10px;
 }
 
-/* Stays in the flow of the top overlay on purpose, and outside #hud: Cesium's
-   credit line owns the bottom-left corner, and this is required attribution so
-   it must not fade with the controls. */
+/* Required attribution lives outside #overlay, docked in the bottom-right
+   corner: #hud fades with opacity, which leaves its height behind, so an
+   in-flow block would be shoved into the middle of the globe while idle. The
+   pill keeps it reachable without covering the view. */
+#creditsBtn {
+  position: fixed;
+  right: 8px;
+  bottom: 4px;
+  z-index: 4;
+  background: rgba(10, 10, 15, 0.78);
+  border: 1px solid #35404f;
+  border-radius: 4px;
+  padding: 2px 6px;
+  color: #9a9ab0;
+  font-family: monospace;
+  font-size: 8.5px;
+  letter-spacing: 0.6px;
+}
+
 #credits {
-  margin-top: 6px;
-  max-width: 260px;
+  position: fixed;
+  right: 8px;
+  bottom: 26px;
+  z-index: 9;
+  margin-top: 0;
+  max-width: min(300px, calc(100vw - 20px));
+  max-height: min(42vh, 300px);
+  overflow-y: auto;
+  padding: 6px 8px;
+  background: rgba(8, 10, 15, 0.94);
+  border: 1px solid #35404f;
+  border-radius: 6px;
   color: #b8b8cc;
   font-size: 9px;
-  line-height: 1.35;
+  line-height: 1.4;
+}
+
+#credits[hidden] {
+  display: none;
 }
 
 #credits a {
@@ -797,4 +1190,213 @@ body {
   font-family: monospace;
   font-size: 12px;
   letter-spacing: 1px;
+}
+
+/* ── Command search ─────────────────────────────────────────────────────────
+   Same shell as the service panel, but capped so the Cesium credit strip
+   below #hud is never covered; the results list is the only scroller. */
+#searchPanel {
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 24px));
+  max-height: min(62vh, 480px);
+  margin-top: 8px;
+  padding: 9px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  background: rgba(8, 10, 15, 0.94);
+  border: 1px solid #35404f;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+}
+
+#searchPanel[hidden] {
+  display: none;
+}
+
+#searchClose {
+  pointer-events: auto;
+  background: none;
+  border: 0;
+  color: #9a9ab0;
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.cs-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+#cmdSearchInput {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  background: rgba(10, 10, 15, 0.9);
+  border: 1px solid #35404f;
+  border-radius: 5px;
+  color: #e8e8f0;
+  font-family: monospace;
+  font-size: 10px;
+  letter-spacing: 0.3px;
+  padding: 6px 7px;
+}
+
+#cmdSearchInput::placeholder {
+  color: #6a6a80;
+  font-size: 9px;
+}
+
+#cmdSearchInput:focus {
+  outline: none;
+  border-color: #35e0c8;
+}
+
+#cmdSearchClear {
+  flex: none;
+  background: none;
+  border: 0;
+  color: #9a9ab0;
+  font-size: 17px;
+  line-height: 1;
+  padding: 0 1px;
+}
+
+#cmdSearchGo {
+  flex: none;
+  background: rgba(53, 224, 200, 0.14);
+  border: 1px solid #35e0c8;
+  border-radius: 5px;
+  color: #35e0c8;
+  font-family: monospace;
+  font-size: 9px;
+  letter-spacing: 1px;
+  padding: 6px 9px;
+}
+
+.cs-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.cs-chips[hidden] {
+  display: none;
+}
+
+.cs-chip {
+  background: rgba(10, 10, 15, 0.85);
+  border: 1px solid #35404f;
+  border-radius: 999px;
+  color: #9a9ab0;
+  font-family: monospace;
+  font-size: 8px;
+  letter-spacing: 0.4px;
+  padding: 4px 8px;
+}
+
+.cs-chip:active {
+  border-color: #35e0c8;
+  color: #e8e8f0;
+}
+
+.cs-results {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cs-section {
+  margin-top: 7px;
+  color: #7a7a92;
+  font-family: monospace;
+  font-size: 8px;
+  letter-spacing: 1.2px;
+}
+
+.cs-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  box-sizing: border-box;
+  background: none;
+  border: 0;
+  border-top: 1px solid rgba(53, 64, 79, 0.45);
+  padding: 6px 2px;
+  color: #e8e8f0;
+  font-family: monospace;
+  font-size: 10px;
+  text-align: left;
+  pointer-events: auto;
+}
+
+.cs-row:first-of-type {
+  border-top: 0;
+}
+
+.cs-row:active {
+  background: rgba(53, 224, 200, 0.1);
+}
+
+.cs-tag {
+  flex: none;
+  min-width: 38px;
+  box-sizing: border-box;
+  border: 1px solid;
+  border-radius: 3px;
+  padding: 2px 3px;
+  font-size: 7.5px;
+  letter-spacing: 0.5px;
+  text-align: center;
+}
+
+.cs-tag-flight { color: #35e0c8; border-color: rgba(53, 224, 200, 0.7); }
+.cs-tag-ship { color: #66b8ff; border-color: rgba(102, 184, 255, 0.7); }
+.cs-tag-sat { color: #c39bff; border-color: rgba(195, 155, 255, 0.7); }
+.cs-tag-cam { color: #ffcc66; border-color: rgba(255, 204, 102, 0.7); }
+.cs-tag-event { color: #ff8a7a; border-color: rgba(255, 138, 122, 0.7); }
+.cs-tag-coord { color: #e8e8f0; border-color: rgba(232, 232, 240, 0.55); }
+.cs-tag-place { color: #35e0c8; border-color: rgba(53, 224, 200, 0.45); }
+
+.cs-primary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-meta {
+  flex: 0 1 auto;
+  max-width: 42%;
+  overflow: hidden;
+  color: #8a8aa0;
+  font-size: 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cs-status {
+  min-height: 10px;
+  margin-top: 5px;
+  color: #7a7a92;
+  font-family: monospace;
+  font-size: 8px;
+  letter-spacing: 0.4px;
+}
+
+.cs-empty {
+  padding: 8px 2px;
+  color: #8a8aa0;
+  font-family: monospace;
+  font-size: 9px;
+  line-height: 1.45;
 }

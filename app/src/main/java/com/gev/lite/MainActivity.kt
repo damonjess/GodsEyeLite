@@ -9,13 +9,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.view.TextureView
+import android.view.Gravity
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -24,12 +25,14 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -37,8 +40,11 @@ import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 /**
  * A small 3D-globe viewer: photorealistic globe with 3D buildings plus public
@@ -89,27 +95,53 @@ class MainActivity : Activity() {
     }
 
     private lateinit var webView: WebView
+    private lateinit var statusBar: LinearLayout
     private lateinit var status: TextView
     private lateinit var settingsPanel: LinearLayout
     private lateinit var ionTokenInput: EditText
     private lateinit var cameraPanel: LinearLayout
+    private lateinit var frameMedia: FrameLayout
     private lateinit var frameImage: ImageView
-    private lateinit var frameVideo: TextureView
+    private lateinit var frameVideo: AspectRatioTextureView
     private lateinit var cameraTitle: TextView
     private lateinit var cameraCredit: TextView
+    private lateinit var cameraActions: LinearLayout
+    private lateinit var fullscreenOverlay: LinearLayout
+    private lateinit var fullscreenTitle: TextView
+    private lateinit var favFrame: Button
+    private lateinit var fullFav: Button
+    private lateinit var opsWallController: OpsWallController
+    private var fullscreen = false
 
     private val repository = CctvRepository()
     private val flights = FlightRepository()
     private val satellites = SatelliteRepository()
     private val events = EventsRepository()
     private val weather = WeatherRepository()
+    private val radar = RadarRepository()
+    private val vessels = VesselRepository()
+    private val spaceWeather = SpaceWeatherRepository()
+    private val skylineRepository by lazy {
+        SkylineRepository(
+            cacheFile = File(cacheDir, "skyline_catalog.json"),
+            seedJson = runCatching {
+                assets.open("skyline_cities.json").bufferedReader().use { it.readText() }
+            }.getOrNull(),
+        )
+    }
     private val flightFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val satelliteFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val eventFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val weatherFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val radarFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val vesselFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val spaceWeatherFetchInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val detailsInFlight: MutableSet<String> =
         java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+    private val vesselDetailsInFlight: MutableSet<String> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
     private val io: ExecutorService = Executors.newFixedThreadPool(4)
+    private val geocoder = GeocoderRepository()
     private val main = Handler(Looper.getMainLooper())
 
     private var geoCallback: android.webkit.GeolocationPermissions.Callback? = null
@@ -117,6 +149,9 @@ class MainActivity : Activity() {
 
     /** Cameras by id, so a tap in the globe can be resolved back to a frame URL. */
     private val cameras = LinkedHashMap<String, CctvCamera>()
+    /** Cameras waiting for the next 400 ms WebView batch. */
+    private val cameraBatch = ArrayList<CctvCamera>()
+    private var cameraFlushScheduled = false
     private var selected: CctvCamera? = null
     private var globeReady = false
     private var pendingWatchAlertConfig: ServiceWatchConfig? = null
@@ -128,7 +163,10 @@ class MainActivity : Activity() {
         }
     }
     private var clipPlayer: ExoPlayer? = null
+    private val insecam by lazy { InsecamRepository(this) }
+    private var mjpegPlayer: MjpegStreamPlayer? = null
     private var stillRefresh: Runnable? = null
+    private var skylineStarted = false
 
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
 
@@ -149,14 +187,35 @@ class MainActivity : Activity() {
 
         setContentView(R.layout.activity_main)
 
+        statusBar = findViewById(R.id.statusBar)
         status = findViewById(R.id.status)
         settingsPanel = findViewById(R.id.settingsPanel)
         ionTokenInput = findViewById(R.id.ionTokenInput)
         cameraPanel = findViewById(R.id.cameraPanel)
+        frameMedia = findViewById(R.id.frameMedia)
+        applyNormalMediaSize()
         frameImage = findViewById(R.id.frameImage)
         frameVideo = findViewById(R.id.frameVideo)
         cameraTitle = findViewById(R.id.cameraTitle)
         cameraCredit = findViewById(R.id.cameraCredit)
+        cameraActions = findViewById(R.id.cameraActions)
+        fullscreenOverlay = findViewById(R.id.fullscreenOverlay)
+        fullscreenTitle = findViewById(R.id.fullscreenTitle)
+        favFrame = findViewById(R.id.favFrame)
+        fullFav = findViewById(R.id.fullFav)
+
+        opsWallController = OpsWallController(
+            activity = this,
+            panel = findViewById(R.id.opsWallPanel),
+            cameras = cameras,
+            frameRepository = repository,
+            skylineRepository = skylineRepository,
+            io = io,
+            main = main,
+            onClose = { onOpsWallClosed() },
+            onPromote = { cameraId -> promoteOpsWallTile(cameraId) },
+            onSeed = { mode -> requestOpsWallSeed(mode) },
+        )
 
         setUpWebView()
         setUpButtons()
@@ -202,6 +261,7 @@ class MainActivity : Activity() {
                 // Push state as soon as the page is up; the bridge's onGlobeReady
                 // covers the case where Cesium says hello first.
                 pushToken()
+                pushPacks()
                 if (cameras.isNotEmpty()) pushCameras()
             }
         }
@@ -253,66 +313,187 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.closeKey).setOnClickListener {
             settingsPanel.visibility = View.GONE
         }
-        findViewById<Button>(R.id.reloadFrame).setOnClickListener {
+        fun reload() {
             selected?.let { camera ->
                 cameraTitle.text = camera.name
+                fullscreenTitle.text = camera.name
                 cameraCredit.text = camera.credit
-                showMedia(camera)
+                if (camera.pack == "skyline" && !camera.pageUrl.isNullOrBlank()) {
+                    // A Skyline token is session-bound: reload must fetch a new
+                    // one rather than merely reusing the resolved URL.
+                    openCamera(camera.id)
+                } else {
+                    showMedia(camera)
+                }
             }
         }
-        findViewById<Button>(R.id.closeFrame).setOnClickListener {
-            cameraPanel.visibility = View.GONE
-            clearStillRefresh()
-            stopClip()
-            selected = null
+        findViewById<Button>(R.id.reloadFrame).setOnClickListener { reload() }
+        findViewById<Button>(R.id.fullReload).setOnClickListener { reload() }
+        favFrame.setOnClickListener {
+            selected?.let { camera -> toggleFavorite(camera) }
+        }
+        fullFav.setOnClickListener {
+            selected?.let { camera -> toggleFavorite(camera) }
+        }
+        findViewById<Button>(R.id.closeFrame).setOnClickListener { closeCameraPanel() }
+        findViewById<Button>(R.id.exitFull).setOnClickListener { exitFullscreen() }
+        findViewById<Button>(R.id.fullFrame).setOnClickListener { enterFullscreen() }
+        findViewById<Button>(R.id.wallFrame).setOnClickListener { openWallFromCurrentCamera() }
+
+        // Tapping the picture is the quickest fullscreen gesture; in fullscreen
+        // it toggles the controls so the feed can be watched unobstructed.
+        frameMedia.setOnClickListener {
+            when {
+                fullscreen -> {
+                    fullscreenOverlay.visibility =
+                        if (fullscreenOverlay.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                }
+                selected != null -> enterFullscreen()
+            }
         }
     }
 
     private fun loadCameras() {
+        // Pack metadata is static. Pushing it first gives the drawer its rows,
+        // credits and FLY TO targets before the first overseas host answers.
+        pushPacks()
         io.execute {
-            val loaded = repository.loadAll()
+            val loaded = repository.loadAll { pack, packCameras ->
+                main.post {
+                    if (isFinishing) return@post
+                    for (camera in packCameras) cameras[camera.id] = camera
+                    cameraBatch.addAll(packCameras)
+                    Log.i(TAG, "camera pack ${pack.key}: ${packCameras.size} (${cameras.size} total)")
+                    status.text = buildStatusLine(cameras.values)
+                    scheduleCameraFlush()
+                }
+            }
             main.post {
                 if (isFinishing) return@post
-                cameras.clear()
-                for (camera in loaded) cameras[camera.id] = camera
+                flushCameraBatch()
                 status.text = buildStatusLine(loaded)
-                pushPacks()
-                pushCameras()
+                Log.i(TAG, "cameras loaded: ${loaded.size} (${cameras.size} unique)")
+                // Skyline needs a first-run crawl plus city geocoding. It runs
+                // after the ordinary packs so it can never delay their pins.
+                loadSkyline()
+            }
+        }
+        io.execute {
+            insecam.load { entries ->
+                if (entries.isEmpty()) return@load
+                val converted = entries.map { e ->
+                    val region = when (e.country.trim().uppercase(Locale.US)) {
+                        "US", "UNITED STATES", "CA", "CANADA", "MX", "MEXICO" -> "na"
+                        "JP", "JAPAN", "AU", "AUSTRALIA", "NZ", "NEW ZEALAND", "SG", "SINGAPORE", "HK", "HONG KONG", "KR", "TW" -> "apac"
+                        else -> "europe"
+                    }
+                    CctvCamera(
+                        id = e.id,
+                        pack = "insecam",
+                        name = e.name,
+                        lat = e.lat,
+                        lon = e.lon,
+                        imageUrl = "",           // keep blank so HTTPS WebView never blocks http:// thumbs
+                        credit = "Insecam (GeoIP approx.)",
+                        videoUrl = e.streamUrl,  // routed to MjpegStreamPlayer below
+                        region = region,
+                        category = "scenic",
+                    )
+                }
+                main.post {
+                    if (isFinishing) return@post
+                    for (cam in converted) cameras[cam.id] = cam
+                    status.text = buildStatusLine(cameras.values.toList())
+                    pushPacks()
+                    pushCameras()
+                }
             }
         }
     }
 
-    private fun buildStatusLine(loaded: List<CctvCamera>): String {
-        if (loaded.isEmpty()) return "No cameras reachable — check your connection"
-        val perPack = loaded.groupingBy { it.pack }.eachCount()
-        val parts = CctvRepository.PACKS.mapNotNull { pack ->
-            perPack[pack.key]?.let { "${pack.label} $it" }
+    private fun loadSkyline() {
+        if (skylineStarted || io.isShutdown) return
+        skylineStarted = true
+        io.execute {
+            val loaded = runCatching { skylineRepository.load() }
+                .getOrElse {
+                    Log.w(TAG, "skyline failed: ${it.message}")
+                    emptyList()
+                }
+            main.post {
+                if (isFinishing) return@post
+                Log.i(TAG, "skyline cameras: ${loaded.size}")
+                if (loaded.isEmpty()) return@post
+                for (camera in loaded) cameras[camera.id] = camera
+                cameraBatch.addAll(loaded)
+                status.text = buildStatusLine(cameras.values)
+                scheduleCameraFlush()
+            }
         }
-        return "${loaded.size} cameras  ·  ${parts.joinToString("  ·  ")}"
     }
 
-    /** Sends the globe the camera list, which is what draws the pins. */
+    /**
+     * The top bar used to list every city, which truncated into an unreadable
+     * wall on a phone. A three-number summary fits on one line at any count.
+     */
+    private fun buildStatusLine(loaded: Collection<CctvCamera>): String {
+        if (loaded.isEmpty()) return "No cameras reachable — check your connection"
+        val packs = loaded.groupingBy { it.pack }.eachCount().size
+        val live = loaded.count { !it.videoUrl.isNullOrBlank() || it.pageUrl != null }
+        return "${compactCount(loaded.size)} cams · ${compactCount(packs)} packs · ${compactCount(live)} live"
+    }
+
+    /** Keeps the header to one line even with the full world-wide catalog. */
+    private fun compactCount(value: Int): String = when {
+        value >= 1_000_000 -> String.format(Locale.US, "%.1fM", value / 1_000_000.0)
+        value >= 1_000 -> String.format(Locale.US, "%.1fK", value / 1_000.0)
+        else -> value.toString()
+    }
+
+    /** Batches pack completions so the bridge is not called once per camera. */
+    private fun scheduleCameraFlush() {
+        if (cameraFlushScheduled) return
+        cameraFlushScheduled = true
+        main.postDelayed({
+            cameraFlushScheduled = false
+            flushCameraBatch()
+        }, 400L)
+    }
+
+    private fun flushCameraBatch() {
+        if (cameraBatch.isEmpty()) return
+        val batch = ArrayList(cameraBatch)
+        cameraBatch.clear()
+        val array = JSONArray()
+        for (camera in batch) array.put(cameraJson(camera))
+        evaluate("window.GEVLite && GEVLite.addCameras($array)")
+    }
+
+    private fun cameraJson(camera: CctvCamera): JSONObject = JSONObject()
+        .put("id", camera.id)
+        .put("pack", camera.pack)
+        .put("name", camera.name)
+        .put("lat", camera.lat)
+        .put("lon", camera.lon)
+        .put("region", camera.region)
+        .put("category", camera.category)
+        // The globe loads thumbnails from the publisher's CDN directly: a plain
+        // <img> needs no CORS, and every pack serves https.
+        .put("imageUrl", camera.imageUrl)
+        // Lets the globe mark a camera card as live video; the native panel
+        // itself already has the full camera record. Skyline cameras are
+        // lazy-live: their token is not fetched until the pin is opened, but
+        // they are still live streams and must appear under the LIVE filter.
+        .put(
+            "videoUrl",
+            camera.videoUrl ?: if (camera.pageUrl != null) "skyline:lazy" else "",
+        )
+
+    /** Sends the full globe camera list; used after a page reload. */
     private fun pushCameras() {
         if (cameras.isEmpty()) return
         val array = JSONArray()
-        for (camera in cameras.values) {
-            array.put(
-                JSONObject()
-                    .put("id", camera.id)
-                    .put("pack", camera.pack)
-                    .put("name", camera.name)
-                    .put("lat", camera.lat)
-                    .put("lon", camera.lon)
-                    // The globe loads thumbnails from the publisher's CDN directly:
-                    // a plain <img> needs no CORS, and every pack serves https.
-                    // Sending the URL here is what lets a card render without a
-                    // round trip through the native frame fetcher.
-                    .put("imageUrl", camera.imageUrl)
-                    // Lets the globe mark a camera card as live video; the
-                    // native panel itself already has the full camera record.
-                    .put("videoUrl", camera.videoUrl ?: ""),
-            )
-        }
+        for (camera in cameras.values) array.put(cameraJson(camera))
         evaluate("window.GEVLite && GEVLite.setCameras($array)")
     }
 
@@ -394,6 +575,65 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Fetches the RainViewer frame manifest for the animated radar layer. */
+    private fun loadRadar() {
+        if (io.isShutdown || !radarFetchInFlight.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                val result = runCatching { radar.load() }.getOrNull()
+                if (result == null) {
+                    evaluate("window.GEVLite && GEVLite.radarFailed && GEVLite.radarFailed()")
+                } else {
+                    evaluate("window.GEVLite && GEVLite.setRadar($result)")
+                }
+            } finally {
+                radarFetchInFlight.set(false)
+            }
+        }
+    }
+
+    /**
+     * Fetches the keyless Digitraffic AIS feed for the ships layer. The layer
+     * starts off, so this only runs after the globe asks for it and every 30 s
+     * after that; nothing is downloaded at startup.
+     */
+    private fun loadVessels() {
+        if (io.isShutdown || !vesselFetchInFlight.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                val result = runCatching { vessels.load() }.getOrNull()
+                if (result.isNullOrEmpty()) {
+                    evaluate("window.GEVLite && GEVLite.vesselsFailed && GEVLite.vesselsFailed()")
+                } else {
+                    evaluate("window.GEVLite && GEVLite.setVessels(${vessels.toJson(result)})")
+                }
+            } finally {
+                vesselFetchInFlight.set(false)
+            }
+        }
+    }
+
+    /**
+     * Fetches the keyless NOAA SWPC space-weather bundle for the aurora layer.
+     * The layer starts off, so nothing is requested at startup: this only runs
+     * after the globe asks, and every five minutes while the layer is active.
+     */
+    private fun loadSpaceWeather() {
+        if (io.isShutdown || !spaceWeatherFetchInFlight.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                val payload = runCatching { spaceWeather.load() }.getOrNull()
+                if (payload == null) {
+                    evaluate("window.GEVLite && GEVLite.spaceWeatherFailed && GEVLite.spaceWeatherFailed()")
+                } else {
+                    evaluate("window.GEVLite && GEVLite.setSpaceWeather($payload)")
+                }
+            } finally {
+                spaceWeatherFetchInFlight.set(false)
+            }
+        }
+    }
+
     /** Fetches the photo and route for one tapped plane and pushes each to the globe as it arrives. */
     private fun loadFlightDetails(hex: String, callsign: String, lat: Double, lon: Double) {
         // A hex code is 6 hex digits. Anything else never reaches a URL or script.
@@ -426,15 +666,55 @@ class MainActivity : Activity() {
         evaluate("window.GEVLite && GEVLite.setFlightDetails('$hex', {$key: $value})")
     }
 
+    /**
+     * On-demand registry/voyage/photo enrichment for one tapped ship. Runs off
+     * the AIS poll entirely: Portnet, Wikidata and Commons are only contacted
+     * after a tap, and VesselRepository caches each result for six hours.
+     */
+    private fun loadVesselDetails(mmsi: String, imo: Int, name: String) {
+        if (io.isShutdown || !Regex("^[0-9]{6,9}$").matches(mmsi)) return
+        if (!vesselDetailsInFlight.add(mmsi)) return
+        io.execute {
+            try {
+                val payload = runCatching {
+                    vessels.detailsFor(mmsi.toLong(), imo, name)
+                }.getOrNull()
+                if (payload == null) {
+                    evaluate("window.GEVLite && GEVLite.vesselDetailsFailed && GEVLite.vesselDetailsFailed('$mmsi')")
+                } else {
+                    evaluate("window.GEVLite && GEVLite.setVesselDetails('$mmsi', $payload)")
+                }
+            } finally {
+                vesselDetailsInFlight.remove(mmsi)
+            }
+        }
+    }
+
     /** Sends per-pack labels and required attributions. */
     private fun pushPacks() {
         val array = JSONArray()
+        array.put(
+            JSONObject()
+                .put("key", "insecam")
+                .put("label", "Insecam (IP Cams)")
+                .put("credit", "Insecam (GeoIP approx.)")
+                .put("region", "world")
+                .put("category", "scenic")
+                .put("centerLat", 52.5)
+                .put("centerLon", -1.5)
+                .put("flyHeightM", 1_800_000.0),
+        )
         for (pack in CctvRepository.PACKS) {
             array.put(
                 JSONObject()
                     .put("key", pack.key)
                     .put("label", pack.label)
-                    .put("credit", pack.credit),
+                    .put("credit", pack.credit)
+                    .put("region", pack.region)
+                    .put("category", pack.category)
+                    .put("centerLat", pack.centerLat)
+                    .put("centerLon", pack.centerLon)
+                    .put("flyHeightM", pack.flyHeightM),
             )
         }
         evaluate("window.GEVLite && GEVLite.setPacks($array)")
@@ -448,19 +728,294 @@ class MainActivity : Activity() {
         main.post { if (!isFinishing) webView.evaluateJavascript(script, null) }
     }
 
+    private fun evalJavascript(script: String, callback: (String?) -> Unit) {
+        main.post {
+            if (!isFinishing) webView.evaluateJavascript(script) { value -> callback(value) }
+        }
+    }
+
+    private fun closeCameraPanel() {
+        if (fullscreen) setFullscreen(false)
+        cameraPanel.visibility = View.GONE
+        clearStillRefresh()
+        stopClip()
+        mjpegPlayer?.stop()
+        mjpegPlayer = null
+        selected = null
+    }
+
+    private fun enterFullscreen() {
+        if (selected == null || cameraPanel.visibility != View.VISIBLE) return
+        setFullscreen(true)
+    }
+
+    private fun exitFullscreen() {
+        setFullscreen(false)
+    }
+
+    /**
+     * Expands the existing panel in place. The player, TextureView and still
+     * remain attached; only layout parameters and the control chrome change,
+     * so rotating or entering fullscreen never restarts the stream.
+     */
+    private fun setFullscreen(on: Boolean) {
+        if (fullscreen == on) return
+        fullscreen = on
+        val panelParams = cameraPanel.layoutParams as FrameLayout.LayoutParams
+        val mediaParams = frameMedia.layoutParams as LinearLayout.LayoutParams
+        if (on) {
+            statusBar.visibility = View.GONE
+            panelParams.height = FrameLayout.LayoutParams.MATCH_PARENT
+            panelParams.gravity = Gravity.TOP
+            cameraPanel.layoutParams = panelParams
+            cameraPanel.setBackgroundColor(0xFF000000.toInt())
+            cameraPanel.setPadding(0, 0, 0, 0)
+            mediaParams.height = 0
+            mediaParams.weight = 1f
+            frameMedia.layoutParams = mediaParams
+            cameraTitle.visibility = View.GONE
+            cameraCredit.visibility = View.GONE
+            cameraActions.visibility = View.GONE
+            fullscreenTitle.text = selected?.name.orEmpty()
+            fullscreenOverlay.visibility = View.VISIBLE
+        } else {
+            panelParams.height = FrameLayout.LayoutParams.WRAP_CONTENT
+            panelParams.gravity = Gravity.BOTTOM
+            cameraPanel.layoutParams = panelParams
+            cameraPanel.setBackgroundColor(0xF00A0A0F.toInt())
+            cameraPanel.setPadding(dp(12), dp(12), dp(12), dp(12))
+            mediaParams.height = normalMediaHeight()
+            mediaParams.weight = 0f
+            frameMedia.layoutParams = mediaParams
+            cameraTitle.visibility = View.VISIBLE
+            cameraCredit.visibility = View.VISIBLE
+            cameraActions.visibility = View.VISIBLE
+            fullscreenOverlay.visibility = View.GONE
+            if (!opsWallController.isShowing) statusBar.visibility = View.VISIBLE
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    /** Leaves room for the action row when the phone is in landscape. */
+    private fun normalMediaHeight(): Int {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return dp(if (landscape) 160 else 240)
+    }
+
+    private fun applyNormalMediaSize() {
+        if (fullscreen) return
+        val params = frameMedia.layoutParams as? LinearLayout.LayoutParams ?: return
+        params.height = normalMediaHeight()
+        params.weight = 0f
+        frameMedia.layoutParams = params
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // configChanges keeps playback alive; only the normal panel needs its
+        // media row shortened so its buttons remain reachable in landscape.
+        applyNormalMediaSize()
+    }
+
+    private fun onOpsWallClosed() {
+        statusBar.visibility = View.VISIBLE
+    }
+
+    /** Camera-panel WALL: pin this camera, then fill from the current view. */
+    private fun openWallFromCurrentCamera() {
+        val camera = selected ?: return
+        val currentId = camera.id
+        evalJavascript(
+            "window.GEVLite && GEVLite.opsWallSeed ? " +
+                "JSON.stringify(GEVLite.opsWallSeed('current', ${JSONObject.quote(currentId)})) : null",
+        ) { raw ->
+            main.post {
+                if (selected?.id != currentId) return@post
+                val payload = OpsWallPayload.parse(raw)
+                if (payload.ids.isNotEmpty() || payload.pool.isNotEmpty()) {
+                    showOpsWall(payload)
+                } else {
+                    showOpsWall(fallbackOpsWallPayload("current", currentId))
+                }
+            }
+        }
+    }
+
+    private fun requestOpsWallSeed(mode: String) {
+        if (!opsWallController.isShowing) return
+        evalJavascript(
+            "window.GEVLite && GEVLite.opsWallSeed ? " +
+                "JSON.stringify(GEVLite.opsWallSeed(${JSONObject.quote(mode)})) : null",
+        ) { raw ->
+            main.post {
+                if (!opsWallController.isShowing) return@post
+                val payload = OpsWallPayload.parse(raw)
+                when {
+                    payload.ids.isNotEmpty() || payload.pool.isNotEmpty() ->
+                        opsWallController.open(payload)
+                    mode == "favs" ->
+                        opsWallController.open(OpsWallPayload())
+                    else ->
+                        opsWallController.open(fallbackOpsWallPayload(mode, null))
+                }
+            }
+        }
+    }
+
+    private fun showOpsWall(payload: OpsWallPayload) {
+        closeCameraPanel()
+        statusBar.visibility = View.GONE
+        opsWallController.open(payload)
+    }
+
+    private fun openOpsWallFromJson(raw: String) {
+        showOpsWall(OpsWallPayload.parse(raw))
+    }
+
+    private fun promoteOpsWallTile(cameraId: String) {
+        openCamera(cameraId)
+        enterFullscreen()
+    }
+
+    private fun fallbackOpsWallPayload(mode: String, currentId: String?): OpsWallPayload {
+        val all = cameras.values.toList()
+        val preferred = all.filter {
+            !it.videoUrl.isNullOrBlank() || it.pageUrl != null
+        }.ifEmpty { all }
+        val current = currentId?.let { cameras[it] }
+        val ordered = when (mode) {
+            "near" -> {
+                val origin = current ?: selected
+                if (origin == null) preferred.shuffled() else preferred.sortedBy {
+                    haversineKm(origin.lat, origin.lon, it.lat, it.lon)
+                }
+            }
+            else -> preferred.shuffled()
+        }
+        val ids = LinkedHashSet<String>()
+        current?.let { ids.add(it.id) }
+        for (camera in ordered) {
+            if (ids.size >= 4) break
+            ids.add(camera.id)
+        }
+        val pool = LinkedHashSet<String>()
+        current?.let { pool.add(it.id) }
+        for (camera in preferred) {
+            if (pool.size >= 96) break
+            pool.add(camera.id)
+        }
+        return OpsWallPayload(ids = ids.toList(), pool = pool.toList())
+    }
+
+    private fun haversineKm(
+        lat1: Double, lon1: Double, lat2: Double, lon2: Double,
+    ): Double {
+        val rad = Math.PI / 180
+        val dLat = (lat2 - lat1) * rad
+        val dLon = (lon2 - lon1) * rad
+        val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(lat1 * rad) * Math.cos(lat2 * rad) *
+            Math.sin(dLon / 2) * Math.sin(dLon / 2)
+        return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+    }
+
     private fun openCamera(id: String) {
         val camera = cameras[id] ?: return
+        // A camera opened from the globe or search takes over from the wall.
+        if (opsWallController.isShowing) opsWallController.close()
         selected = camera
         cameraTitle.text = camera.name
+        fullscreenTitle.text = camera.name
         cameraCredit.text = camera.credit
         cameraPanel.visibility = View.VISIBLE
-        showMedia(camera)
+        if (camera.pack == "skyline" && !camera.pageUrl.isNullOrBlank()) {
+            showSkyline(camera)
+        } else {
+            showMedia(camera)
+        }
+        refreshFavoriteButton(camera)
+    }
+
+    /**
+     * SkylineWebcams tokens are session-bound, so the poster is shown first and
+     * a fresh detail page is fetched on every open/reload. The stream is played
+     * only after the token has been rewritten to the real live endpoint.
+     */
+    private fun showSkyline(camera: CctvCamera) {
+        stopClip()
+        clearStillRefresh()
+        frameVideo.setAspectRatio(0f)
+        frameVideo.visibility = View.GONE
+        frameImage.visibility = View.VISIBLE
+        if (camera.imageUrl.isNotBlank()) loadFrame(camera)
+        cameraCredit.text = "${camera.credit}  ·  ${getString(R.string.skyline_resolving)}"
+        val pageUrl = camera.pageUrl ?: return
+        io.execute {
+            val stream = runCatching { skylineRepository.resolveStream(pageUrl) }.getOrNull()
+            main.post {
+                if (isFinishing || selected?.id != camera.id) return@post
+                if (stream == null) {
+                    cameraCredit.text =
+                        "${camera.credit}  ·  ${getString(R.string.skyline_unavailable)}"
+                    showStill(camera)
+                } else {
+                    val live = camera.copy(videoUrl = stream)
+                    selected = live
+                    showMedia(live)
+                }
+            }
+        }
+    }
+
+    /**
+     * Favorites live in the WebView's localStorage so the drawer and the native
+     * panel share one list. The native button mirrors that state for the camera
+     * that is currently open.
+     */
+    private fun refreshFavoriteButton(camera: CctvCamera) {
+        setFavoriteButtons(false)
+        webView.evaluateJavascript(
+            "window.GEVLite && GEVLite.isCameraFavorite ? " +
+                "GEVLite.isCameraFavorite(${JSONObject.quote(camera.id)}) : false",
+        ) { value ->
+            if (selected?.id == camera.id) setFavoriteButtons(value == "true")
+        }
+    }
+
+    private fun toggleFavorite(camera: CctvCamera) {
+        webView.evaluateJavascript(
+            "window.GEVLite && GEVLite.toggleCameraFavorite ? " +
+                "GEVLite.toggleCameraFavorite(${JSONObject.quote(camera.id)}) : false",
+        ) { value ->
+            if (selected?.id == camera.id) setFavoriteButtons(value == "true")
+        }
+    }
+
+    private fun setFavoriteButtons(saved: Boolean) {
+        val label = getString(if (saved) R.string.fav_saved else R.string.fav_save)
+        favFrame.text = label
+        fullFav.text = label
     }
 
     /** Shows the clip when the feed publishes one, otherwise the still. */
     private fun showMedia(camera: CctvCamera) {
         stopClip()
         clearStillRefresh()
+        mjpegPlayer?.stop()
+        mjpegPlayer = null
+        frameVideo.setAspectRatio(0f)
+        if (camera.pack == "insecam" && !camera.videoUrl.isNullOrBlank()) {
+            frameVideo.visibility = View.GONE
+            frameImage.visibility = View.VISIBLE
+            cameraCredit.text = "${camera.credit}  ·  ${getString(R.string.frame_loading)}"
+            mjpegPlayer = MjpegStreamPlayer(frameImage) { stateText ->
+                if (selected?.id == camera.id) {
+                    cameraCredit.text = "${camera.credit}  ·  $stateText"
+                }
+            }.also { it.start(camera.videoUrl) }
+            return
+        }
         frameImage.setImageDrawable(null)
         val clip = camera.videoUrl
         if (clip == null) {
@@ -470,10 +1025,10 @@ class MainActivity : Activity() {
             return
         }
 
-        // Keep the publisher's still under the video while the stream negotiates.
-        // Caltrans' HLS host can take half a minute to answer, and a black panel
-        // in the meantime looked like the camera was dead.
-        frameVideo.visibility = View.GONE
+        // TextureView must be laid out before ExoPlayer attaches its Surface.
+        // A GONE TextureView has no surface; the decoder then initializes and
+        // fails with a rendered-output error on some Android GPUs.
+        frameVideo.visibility = View.VISIBLE
         if (camera.imageUrl.isNotBlank()) {
             frameImage.visibility = View.VISIBLE
             loadFrame(camera)
@@ -507,7 +1062,12 @@ class MainActivity : Activity() {
         val player = ExoPlayer.Builder(this).build()
         clipPlayer = player
         val isCaltrans = url.startsWith("https://wzmedia.dot.ca.gov/")
-        val fallbackDelay = if (isCaltrans) CALTRANS_CLIP_TIMEOUT_MS else 6_000L
+        val isSkyline = url.startsWith("https://hd-auth.skylinewebcams.com/")
+        val fallbackDelay = when {
+            isCaltrans -> CALTRANS_CLIP_TIMEOUT_MS
+            isSkyline -> 14_000L
+            else -> 6_000L
+        }
         val timeoutRunnable = Runnable {
             if (clipPlayer == player && selected?.id == camera.id && !player.isPlaying && player.playbackState != Player.STATE_READY) {
                 Log.w(TAG, "clip playback timed out, falling back to still image")
@@ -519,6 +1079,12 @@ class MainActivity : Activity() {
             player.volume = 0f
             player.repeatMode = Player.REPEAT_MODE_ONE
             player.addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (selected?.id == camera.id) {
+                        frameVideo.setAspectRatio(videoSize.width, videoSize.height)
+                    }
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY && selected?.id == camera.id) {
                         main.removeCallbacks(timeoutRunnable)
@@ -539,6 +1105,7 @@ class MainActivity : Activity() {
 
                 override fun onRenderedFirstFrame() {
                     if (selected?.id == camera.id) {
+                        Log.i(TAG, "clip first frame: ${camera.pack}")
                         clearStillRefresh()
                         frameImage.visibility = View.GONE
                     }
@@ -552,17 +1119,43 @@ class MainActivity : Activity() {
             })
             val http = DefaultHttpDataSource.Factory()
                 .setUserAgent(BROWSER_MEDIA_USER_AGENT)
-                .setConnectTimeoutMs(if (isCaltrans) CALTRANS_CONNECT_TIMEOUT_MS else 6_000)
-                .setReadTimeoutMs(if (isCaltrans) CALTRANS_READ_TIMEOUT_MS else 6_000)
+                .setConnectTimeoutMs(
+                    when {
+                        isCaltrans -> CALTRANS_CONNECT_TIMEOUT_MS
+                        isSkyline -> 12_000
+                        else -> 6_000
+                    },
+                )
+                .setReadTimeoutMs(
+                    when {
+                        isCaltrans -> CALTRANS_READ_TIMEOUT_MS
+                        isSkyline -> 12_000
+                        else -> 6_000
+                    },
+                )
                 .setAllowCrossProtocolRedirects(true)
             if (url.startsWith("https://video.deldot.gov/")) {
                 // Its own map sends a browser identity and referer.
                 http.setDefaultRequestProperties(mapOf("Referer" to "https://deldot.gov/map/"))
             }
+            if (isSkyline) {
+                // The Skyline CDN checks the embedding site. These headers are
+                // attached to the playlist and every segment request.
+                http.setDefaultRequestProperties(
+                    mapOf(
+                        "Origin" to "https://www.skylinewebcams.com",
+                        "Referer" to "https://www.skylinewebcams.com/",
+                    ),
+                )
+            }
             // Infers HLS for .m3u8 (DelDOT/Norway) and progressive MP4 for
             // TfL's short clips; forcing HlsMediaSource would break the clips.
             val source = DefaultMediaSourceFactory(http)
                 .createMediaSource(MediaItem.fromUri(url))
+            Log.i(
+                TAG,
+                "clip start: ${camera.pack} ${if (isSkyline) "skyline" else "generic"}",
+            )
             player.setMediaSource(source)
             player.prepare()
             player.playWhenReady = true
@@ -578,6 +1171,7 @@ class MainActivity : Activity() {
     private fun showStill(camera: CctvCamera) {
         releasePlayer()
         clearStillRefresh()
+        frameVideo.setAspectRatio(0f)
         frameVideo.visibility = View.GONE
         frameImage.visibility = View.VISIBLE
         // DelDOT publishes no still. Without this guard the fallback tried to
@@ -607,6 +1201,7 @@ class MainActivity : Activity() {
             runCatching { player.release() }
         }
         clipPlayer = null
+        frameVideo.setAspectRatio(0f)
     }
 
     private fun loadFrame(camera: CctvCamera, auto: Boolean = false) {
@@ -690,6 +1285,12 @@ class MainActivity : Activity() {
             main.post { this@MainActivity.openCamera(id) }
         }
 
+        /** WebView drawer's WALL entry point: JSON array or {ids,pool}. */
+        @JavascriptInterface
+        fun openOpsWall(cameraIdsJson: String) {
+            main.post { this@MainActivity.openOpsWallFromJson(cameraIdsJson) }
+        }
+
         @JavascriptInterface
         fun requestFlights(lat: Double, lon: Double, radiusNm: Double) {
             loadFlights(lat, lon, radiusNm)
@@ -711,6 +1312,44 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun requestRadar() {
+            loadRadar()
+        }
+
+        @JavascriptInterface
+        fun requestVessels() {
+            loadVessels()
+        }
+
+        @JavascriptInterface
+        fun requestSpaceWeather() {
+            loadSpaceWeather()
+        }
+
+        /**
+         * Command-panel place lookup. The WebView debounces, so this sees at
+         * most one call per settled query; the repository owns the cache.
+         * Results go back as JSON text because the array can contain quotes.
+         */
+        @JavascriptInterface
+        fun searchPlaces(query: String, requestId: Int) {
+            val trimmed = query.trim()
+            if (trimmed.length < 2 || io.isShutdown) return
+            io.execute {
+                val results = runCatching { geocoder.search(trimmed) }.getOrElse { JSONArray() }
+                evaluate(
+                    "window.GEVLite && GEVLite.setPlaceSearchResults(" +
+                        "$requestId, ${JSONObject.quote(results.toString())})",
+                )
+            }
+        }
+
+        @JavascriptInterface
+        fun requestVesselDetails(mmsi: String, imo: Int, name: String) {
+            loadVesselDetails(mmsi, imo, name)
+        }
+
+        @JavascriptInterface
         fun requestFlightDetails(hex: String, callsign: String, lat: Double, lon: Double) {
             loadFlightDetails(hex, callsign, lat, lon)
         }
@@ -721,7 +1360,12 @@ class MainActivity : Activity() {
             val uri = android.net.Uri.parse(url)
             val host = uri.host.orEmpty()
             val allowed = host == "planespotters.net" || host.endsWith(".planespotters.net") ||
-                host == "open-meteo.com" || host.endsWith(".open-meteo.com")
+                host == "open-meteo.com" || host.endsWith(".open-meteo.com") ||
+                host == "commons.wikimedia.org" || host.endsWith(".wikimedia.org") ||
+                host == "wikidata.org" || host.endsWith(".wikidata.org") ||
+                host == "en.wikipedia.org" || host.endsWith(".wikipedia.org") ||
+                host == "vesselfinder.com" || host.endsWith(".vesselfinder.com") ||
+                host == "marinetraffic.com" || host.endsWith(".marinetraffic.com")
             if (uri.scheme != "https" || !allowed) return
             this@MainActivity.runOnUiThread {
                 runCatching {
@@ -741,13 +1385,10 @@ class MainActivity : Activity() {
     @Deprecated("Framework Activity back handling")
     override fun onBackPressed() {
         when {
+            opsWallController.isShowing -> opsWallController.close()
+            fullscreen -> exitFullscreen()
             settingsPanel.visibility == View.VISIBLE -> settingsPanel.visibility = View.GONE
-            cameraPanel.visibility == View.VISIBLE -> {
-                cameraPanel.visibility = View.GONE
-                clearStillRefresh()
-                stopClip()
-                selected = null
-            }
+            cameraPanel.visibility == View.VISIBLE -> closeCameraPanel()
             else -> super.onBackPressed()
         }
     }
@@ -902,7 +1543,10 @@ class MainActivity : Activity() {
         unregisterWatchAlertReceiver()
         super.onPause()
         webView.onPause()
+        opsWallController.onPause()
         clearStillRefresh()
+        mjpegPlayer?.stop()
+        mjpegPlayer = null
         // Do not keep streaming a clip (or holding the decoder) in the background.
         clipPlayer?.let { player -> runCatching { if (player.isPlaying) player.pause() } }
     }
@@ -914,6 +1558,7 @@ class MainActivity : Activity() {
         webView.onResume()
         pushServiceWatchAlertsState()
         pushServiceWatchAlertHistory()
+        opsWallController.onResume()
         if (cameraPanel.visibility == View.VISIBLE) {
             selected?.let { camera -> showMedia(camera) }
         }
@@ -923,8 +1568,11 @@ class MainActivity : Activity() {
         ServiceWatchService.appVisible = false
         unregisterWatchAlertReceiver()
         pendingWatchAlertConfig = null
+        opsWallController.shutdown()
         clearStillRefresh()
         stopClip()
+        mjpegPlayer?.stop()
+        mjpegPlayer = null
         io.shutdownNow()
         (webView.parent as? android.view.ViewGroup)?.removeView(webView)
         webView.destroy()

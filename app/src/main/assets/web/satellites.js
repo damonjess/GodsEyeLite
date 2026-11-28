@@ -45,6 +45,8 @@
     note: '',
     selectionLabel: null,
     orbit: null,
+    models: { station: null, recon: null },
+    activeModelKey: null,
     coneOn: true,
     conePrimitive: null,
     footprint: null,
@@ -291,6 +293,7 @@
     if (state.labels) state.labels.removeAll();
     if (state.orbit) state.orbit.removeAll();
     removeSensorCone();
+    hideSatModels();
     state.items = [];
     state.byId.clear();
     state.selectionLabel = null;
@@ -416,7 +419,7 @@
       rec.bb.show = rec.visible && onNearSide;
       if (rec.stationLabel) {
         rec.stationLabel.position = rec.cart;
-        rec.stationLabel.show = rec.visible && onNearSide;
+        rec.stationLabel.show = rec.visible && onNearSide && rec.id !== state.selectedId;
       }
       if (rec.bb.show) rec.bb.position = rec.cart;
     }
@@ -426,6 +429,7 @@
       if (selected) {
         if (state.selectionLabel && selected.cart) state.selectionLabel.position = selected.cart;
         updateSensorCone(selected);
+        updateSatModel(selected);
       }
       updateCard();
     }
@@ -443,6 +447,10 @@
     rec.bb.color = Cesium.Color.WHITE;
     buildOrbit(rec);
     buildSensorCone(rec);
+    updateSatModel(rec);
+    // A station's always-on label sits almost exactly where the selection
+    // label lands, so the two would print on top of each other.
+    if (rec.stationLabel) rec.stationLabel.show = false;
     state.selectionLabel = state.labels.add({
       text: rec.name,
       font: '600 11px monospace',
@@ -451,7 +459,9 @@
       outlineWidth: 3,
       style: Cesium.LabelStyle.FILL_AND_OUTLINE,
       verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
-      pixelOffset: new Cesium.Cartesian2(0, -18),
+      // Clear of the 3D model, which at minimumPixelSize 88 stands well above
+      // the old -18 offset.
+      pixelOffset: new Cesium.Cartesian2(0, -54),
     });
     if (rec.cart) state.selectionLabel.position = rec.cart;
     state.ui.card.style.display = 'block';
@@ -471,6 +481,7 @@
     }
     if (state.orbit) state.orbit.removeAll();
     removeSensorCone();
+    hideSatModels();
     if (rec) {
       rec.bb.scale = CFG.iconScale;
       rec.bb.color = colorFor(rec.category);
@@ -481,6 +492,63 @@
       state.selectionLabel = null;
     }
     if (state.ui.card) state.ui.card.style.display = 'none';
+  }
+
+  function initSatModels(viewer) {
+    const loadOne = (key, url, animate) => {
+      Cesium.Model.fromGltfAsync({
+        url,
+        show: false,
+        scale: 1200,
+        minimumPixelSize: 88,
+        maximumScale: 160_000,
+        lightColor: new Cesium.Cartesian3(7.0, 7.0, 7.0),
+      })
+        .then((model) => {
+          if (!state.viewer) return;
+          viewer.scene.primitives.add(model);
+          if (animate && model.activeAnimations) {
+            const play = () => {
+              try {
+                model.activeAnimations.addAll({ loop: Cesium.ModelAnimationLoop.REPEAT });
+              } catch (error) {
+                log(`${key} animation unavailable: ` + (error && error.message));
+              }
+            };
+            if (model.ready) play();
+            else model.readyEvent.addEventListener(play);
+          }
+          state.models[key] = model;
+          if (state.selectedId) {
+            const selected = state.byId.get(state.selectedId);
+            if (selected) updateSatModel(selected);
+          }
+        })
+        .catch((error) => log(`${key} 3D model unavailable: ` + (error && error.message)));
+    };
+
+    loadOne('station', 'iss.glb', false);
+    loadOne('recon', 'sat_recon.glb', true);
+  }
+
+  function hideSatModels() {
+    for (const model of Object.values(state.models)) {
+      if (model) model.show = false;
+    }
+    state.activeModelKey = null;
+  }
+
+  function updateSatModel(rec) {
+    hideSatModels();
+    if (!rec || !rec.cart || !state.enabled) return false;
+    const key = rec.category === 'station' ? 'station' : 'recon';
+    const model = state.models[key];
+    if (!model) return false;
+    model.modelMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(rec.cart);
+    model.show = true;
+    state.activeModelKey = key;
+    rec.bb.show = false;
+    return true;
   }
 
   function updateCard() {
@@ -608,7 +676,7 @@
             }),
             attributes: {
               color: Cesium.ColorGeometryInstanceAttribute.fromColor(
-                baseColor.withAlpha(0.16),
+                baseColor.withAlpha(0.08),
               ),
             },
           }),
@@ -736,11 +804,23 @@
         name: rec.name,
         getCartesian: () => rec.cart,
         getHeading: () => 0,
-        // Look steeply down at the satellite from above. The previous shallow
-        // angle pointed away from Earth at MEO/GEO altitudes; this keeps the
-        // satellite centred with the Earth's limb in the lower frame.
-        getBack: () => Math.max(250_000, (rec.altM || 0) * 0.02),
-        getUp: () => Math.max(900_000, (rec.altM || 0) * 0.14),
+        // 3/4 oblique instead of straight overhead: the dip angle to the limb
+        // plus a small lift lets the cone taper toward the curved horizon at
+        // LEO, MEO and GEO alike, instead of flattening into a full-screen disk.
+        getBack: () => {
+          const h = Math.max(100_000, rec.altM || 0);
+          const dip = Math.acos(EARTH_R_M / (EARTH_R_M + h));
+          const angle = Math.min(1.42, Math.max(0.68, dip + 0.12));
+          const dist = Math.max(650_000, h * 0.28);
+          return dist * Math.cos(angle);
+        },
+        getUp: () => {
+          const h = Math.max(100_000, rec.altM || 0);
+          const dip = Math.acos(EARTH_R_M / (EARTH_R_M + h));
+          const angle = Math.min(1.42, Math.max(0.68, dip + 0.12));
+          const dist = Math.max(650_000, h * 0.28);
+          return dist * Math.sin(angle);
+        },
       });
     }
     updateCard();
@@ -775,6 +855,7 @@
     state.collection = viewer.scene.primitives.add(new Cesium.BillboardCollection());
     state.labels = viewer.scene.primitives.add(new Cesium.LabelCollection());
     state.orbit = viewer.scene.primitives.add(new Cesium.PolylineCollection());
+    initSatModels(viewer);
     state.footprint = viewer.scene.primitives.add(new Cesium.PolylineCollection());
     window.addEventListener('gev:dismissCards', (event) => {
       if (event.detail !== 'sat') clearSelection();
@@ -824,6 +905,66 @@
 
   window.GEVLite = window.GEVLite || {};
   window.GEVLite.setSatellites = setSatellites;
+  /** Read-only local satellite search used by the command panel. */
+  window.GEVLite.searchSatellites = (q, limit = 4) => {
+    const needle = String(q || '').trim().toLowerCase();
+    if (needle.length < 2) return [];
+    const matches = [];
+    for (const rec of state.items) {
+      const values = [rec.name, String(rec.id), rec.category].map((value) =>
+        String(value || '').toLowerCase(),
+      );
+      let rank = -1;
+      for (let i = 0; i < values.length; i++) {
+        const index = values[i].indexOf(needle);
+        if (index < 0) continue;
+        // An exact NORAD id should outrank a name fragment.
+        const score = index === 0 ? i : i + 9;
+        if (rank < 0 || score < rank) rank = score;
+      }
+      if (rank < 0) continue;
+      matches.push({ rec, rank });
+    }
+    matches.sort((a, b) => a.rank - b.rank);
+    const max = Math.max(1, Number(limit) || 4);
+    return matches.slice(0, max).map(({ rec }) => ({
+      id: rec.id,
+      name: rec.name,
+      category: rec.category,
+      lat: rec.lat,
+      lon: rec.lon,
+      altM: rec.altM,
+    }));
+  };
+  /** Enables satellites if needed, selects one, and either chases or frames it. */
+  window.GEVLite.focusSatellite = (id, orbit = false) => {
+    const key = String(id || '').trim();
+    let rec = state.byId.get(key);
+    if (!rec) {
+      const wanted = key.toLowerCase();
+      rec = state.items.find((item) => {
+        const name = String(item.name || '').toLowerCase();
+        return name === wanted || (wanted === '25544' && name.includes('iss (zarya)')) || name.includes(wanted);
+      });
+    }
+    if (!rec) return false;
+    if (!state.enabled) setEnabled(true);
+    if (!rec.cart) update(new Date());
+    select(rec.id);
+    const api = window.GEVLite;
+    const chaseId = 'sat:' + rec.id;
+    if (orbit) {
+      if (!(api && typeof api.isChasing === 'function' && api.isChasing(chaseId))) toggleOrbit();
+    } else {
+      if (api && typeof api.isChasing === 'function' && api.isChasing(chaseId)) api.stopChase();
+      if (state.viewer) {
+        const target =
+          rec.cart || Cesium.Cartesian3.fromDegrees(rec.lon, rec.lat, rec.altM || 400_000);
+        state.viewer.camera.flyTo({ destination: target, duration: 1.4 });
+      }
+    }
+    return true;
+  };
   window.GEVLite.satellitesFailed = satellitesFailed;
   window.GEVLite.setSatellitesEnabled = setEnabled;
   // Programmatic selection hook for tests and future deep links.

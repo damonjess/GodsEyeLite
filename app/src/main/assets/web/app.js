@@ -65,6 +65,14 @@
     a22: '#ff8f8f',
     deldot: '#ff6b6b',
     california: '#ffb84d',
+    odh: '#8fd6ff',
+    iceland: '#9fe8d8',
+    singapore: '#ff5f7e',
+    nzta: '#c6ff6b',
+    oregon: '#ffa94d',
+    usgs: '#ff7a45',
+    skyline: '#63e6be',
+    insecam: '#ff2e93',
   };
   const FALLBACK_COLOR = '#c8c8d8';
 
@@ -114,10 +122,29 @@
     // The drawn pins, kept so horizon culling can flip their visibility
     // without rebuilding the whole collection.
     pointRecords: [],
+    recordById: new Map(),
+    // Flat x,y,z,sq buffers for the cull loop: no allocation per frame.
+    cullBuffer: null,
+    cullMatch: null,
+    cullShown: null,
+    pointPrimitives: [],
     thumbs: null,
     cameras: [],
+    cameraIds: new Set(),
     packs: [],
+    packByKey: new Map(),
     hidden: new Set(),
+    favorites: new Set(readFavoriteIds()),
+    favoritesOnly: false,
+    region: 'world', // world | europe | na | apac | near
+    category: 'all', // all | traffic | scenic | weather | nature
+    cameraSearch: '',
+    near: null, // { lat, lon, radiusKm }
+    packCounts: new Map(),
+    matchCount: 0,
+    visibleCount: 0,
+    lastCullMs: 0,
+    lastFilterMs: 0,
     camerasOn: true,
     cameraType: 'all', // 'all' | 'still' | 'live'
     planesOn: true,
@@ -151,17 +178,101 @@
     return PACK_COLORS[pack] || FALLBACK_COLOR;
   }
 
+  function readFavoriteIds() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('gev_fav_cams') || '[]');
+      return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
+    } catch (error) {
+      return [];
+    }
+  }
+
+  function saveFavoriteIds() {
+    try {
+      localStorage.setItem('gev_fav_cams', JSON.stringify(Array.from(state.favorites)));
+    } catch (error) {
+      /* private mode or a quota error: favorites stay session-only */
+    }
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const rad = Math.PI / 180;
+    const dLat = (lat2 - lat1) * rad;
+    const dLon = (lon2 - lon1) * rad;
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  /** Adds the lower-case haystack and pack metadata once per camera. */
+  function decorateCamera(camera) {
+    const pack = state.packByKey.get(camera.pack);
+    const label = pack ? pack.label : camera.pack;
+    camera.searchText = (
+      (camera.name || '') + ' ' + (camera.pack || '') + ' ' + label + ' ' + (camera.id || '')
+    ).toLowerCase();
+    camera._region = camera.region || (pack ? pack.region : '');
+    camera._category = camera.category || (pack ? pack.category : '');
+  }
+
+  function decorateCameras() {
+    for (const camera of state.cameras) decorateCamera(camera);
+  }
+
+  function cameraDistanceKm(camera) {
+    if (!state.near) return null;
+    return haversineKm(state.near.lat, state.near.lon, camera.lat, camera.lon);
+  }
+
+  // World packs span several continents. Their cameras are assigned to a
+  // region tab by position instead of being visible only under WORLD.
+  const REGION_BOUNDS = {
+    europe: { minLat: 34, maxLat: 72, minLon: -25, maxLon: 45 },
+    na: { minLat: 14, maxLat: 75, minLon: -170, maxLon: -50 },
+    apac: { minLat: -50, maxLat: 60, minLon: 65, maxLon: 180 },
+  };
+
+  function cameraInRegionBounds(camera, region) {
+    const bounds = REGION_BOUNDS[region];
+    if (!bounds) return false;
+    return (
+      camera.lat >= bounds.minLat &&
+      camera.lat <= bounds.maxLat &&
+      camera.lon >= bounds.minLon &&
+      camera.lon <= bounds.maxLon
+    );
+  }
+
   /**
-   * Whether a camera belongs in the current layer/filter. Pack chips, the
-   * camera switch and the type buttons all reduce the same set, so the pins,
-   * thumbnails and count cannot disagree.
+   * Whether a camera belongs in the current layer/filter. The drawer, the
+   * globe pins, the thumbnails and the counts all reduce the same set, so they
+   * cannot disagree. This is intentionally a pure predicate: filters call it
+   * in place and never rebuild the PointPrimitiveCollection.
    */
   function cameraMatches(camera) {
     if (!state.camerasOn) return false;
     if (state.hidden.has(camera.pack)) return false;
     if (!isFinite(camera.lat) || !isFinite(camera.lon)) return false;
+    if (state.region !== 'world' && state.region !== 'near') {
+      if (camera._region !== state.region) {
+        if (camera._region !== 'world' || !cameraInRegionBounds(camera, state.region)) {
+          return false;
+        }
+      }
+    }
+    if (state.category !== 'all' && camera._category !== state.category) return false;
     if (state.cameraType === 'live' && !camera.videoUrl) return false;
     if (state.cameraType === 'still' && camera.videoUrl) return false;
+    if (state.favoritesOnly && !state.favorites.has(camera.id)) return false;
+    if (state.cameraSearch) {
+      const text = camera.searchText || String(camera.name || '').toLowerCase();
+      if (!text.includes(state.cameraSearch)) return false;
+    }
+    if (state.near) {
+      const distance = cameraDistanceKm(camera);
+      if (distance == null || distance > state.near.radiusKm) return false;
+    }
     return true;
   }
 
@@ -237,7 +348,6 @@
     wirePicking(viewer);
     wireThumbnails(viewer);
     wireHudAutoHide();
-    renderPackChips();
     renderLayers();
     wireLayers();
     updateCountLabel();
@@ -418,6 +528,59 @@
 
   // ── Camera pins ────────────────────────────────────────────────────────────
 
+  function createPoint(camera, collection) {
+    const position = Cesium.Cartesian3.fromDegrees(camera.lon, camera.lat);
+    state.positions.set(camera.id, position);
+    const isInsecam = camera.pack === 'insecam';
+    const pointColor = Cesium.Color.fromCssColorString(colorFor(camera.pack));
+    const primitive = collection.add({
+      position,
+      pixelSize: isInsecam ? 10 : 7,
+      // At world view thousands of pins merge into dense clusters. Shrinking
+      // them with distance keeps the city-scale view crisp, and a dark shade
+      // of each pack's own colour as the outline stops those clusters from
+      // turning into black masses.
+      scaleByDistance: isInsecam
+        ? new Cesium.NearFarScalar(150_000, 1.0, 12_000_000, 0.72)
+        : new Cesium.NearFarScalar(150_000, 1.0, 9_000_000, 0.42),
+      color: pointColor,
+      outlineColor: isInsecam
+        ? Cesium.Color.WHITE
+        : new Cesium.Color(
+            pointColor.red * 0.32,
+            pointColor.green * 0.32,
+            pointColor.blue * 0.32,
+            1.0,
+          ),
+      outlineWidth: isInsecam ? 2 : 1,
+      // Road-level cameras sit under terrain and, once you are close enough
+      // for the depth buffer to resolve metres, under photoreal buildings
+      // too — which is exactly where the pins used to vanish. Drawing them
+      // regardless of depth is the fix; refreshHorizonCulling() then puts the
+      // horizon back, since nothing else hides the far hemisphere.
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      show: false,
+      // Picking reads this back to identify which camera was tapped.
+      id: camera.id,
+    });
+    const record = {
+      camera,
+      primitive,
+      position,
+      positionSquared: Cesium.Cartesian3.magnitudeSquared(position),
+      matchesFilter: false,
+      index: state.pointRecords.length,
+    };
+    state.pointRecords.push(record);
+    state.recordById.set(camera.id, record);
+    return record;
+  }
+
+  /**
+   * Builds the one collection that lives for the whole session. Every camera
+   * gets a primitive, including filtered-out ones, so changing a filter is a
+   * visibility toggle rather than a teardown of tens of thousands of objects.
+   */
   function rebuildPoints() {
     const viewer = state.viewer;
     if (!viewer) return;
@@ -427,50 +590,129 @@
       state.points = null;
     }
 
+    decorateCameras();
     state.positions.clear();
     state.pointRecords = [];
-    state.lastCullCamera = null;
+    state.recordById.clear();
     const collection = new Cesium.PointPrimitiveCollection();
-    for (const camera of state.cameras) {
-      if (!cameraMatches(camera)) continue;
-      const position = Cesium.Cartesian3.fromDegrees(camera.lon, camera.lat);
-      state.positions.set(camera.id, position);
-      const pointColor = Cesium.Color.fromCssColorString(colorFor(camera.pack));
-      const primitive = collection.add({
-        position,
-        pixelSize: 7,
-        // At world view thousands of pins merge into dense clusters. Shrinking
-        // them with distance keeps the city-scale view crisp, and a dark shade
-        // of each pack's own colour as the outline stops those clusters from
-        // turning into black masses.
-        scaleByDistance: new Cesium.NearFarScalar(150_000, 1.0, 9_000_000, 0.42),
-        color: pointColor,
-        outlineColor: new Cesium.Color(
-          pointColor.red * 0.32,
-          pointColor.green * 0.32,
-          pointColor.blue * 0.32,
-          1.0,
-        ),
-        outlineWidth: 1,
-        // Road-level cameras sit under terrain and, once you are close enough
-        // for the depth buffer to resolve metres, under photoreal buildings
-        // too — which is exactly where the pins used to vanish. Drawing them
-        // regardless of depth is the fix; refreshHorizonCulling() then puts the
-        // horizon back, since nothing else hides the far hemisphere.
-        disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        // Picking reads this back to identify which camera was tapped.
-        id: camera.id,
-      });
-      state.pointRecords.push({
-        primitive,
-        position,
-        positionSquared: Cesium.Cartesian3.magnitudeSquared(position),
-      });
-    }
+    for (const camera of state.cameras) createPoint(camera, collection);
     viewer.scene.primitives.add(collection);
     state.points = collection;
-    refreshHorizonCulling();
+    rebuildCullBuffer();
+    applyFilters();
+  }
+
+  /**
+   * Appends a progressive batch without disturbing existing primitives. This is
+   * what makes the first country's cameras visible while later hosts are still
+   * connecting.
+   */
+  function addCameras(cameras) {
+    if (!Array.isArray(cameras) || cameras.length === 0) return;
+    if (!state.viewer || !state.points) {
+      for (const camera of cameras) {
+        if (!camera || !camera.id || state.cameraIds.has(camera.id)) continue;
+        state.cameraIds.add(camera.id);
+        state.cameras.push(camera);
+      }
+      decorateCameras();
+      if (state.viewer) rebuildPoints();
+      else applyFilters();
+      return;
+    }
+
+    const collection = state.points;
+    let added = 0;
+    for (const camera of cameras) {
+      if (!camera || !camera.id || state.cameraIds.has(camera.id)) continue;
+      decorateCamera(camera);
+      state.cameraIds.add(camera.id);
+      state.cameras.push(camera);
+      createPoint(camera, collection);
+      added++;
+    }
+    if (added === 0) return;
+    rebuildCullBuffer();
+    applyFilters();
+  }
+
+  function rebuildCullBuffer() {
+    const count = state.pointRecords.length;
+    const buffer = new Float64Array(count * 4);
+    const match = new Uint8Array(count);
+    const shown = new Uint8Array(count);
+    const primitives = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const record = state.pointRecords[i];
+      record.index = i;
+      const offset = i * 4;
+      buffer[offset] = record.position.x;
+      buffer[offset + 1] = record.position.y;
+      buffer[offset + 2] = record.position.z;
+      buffer[offset + 3] = record.positionSquared;
+      primitives[i] = record.primitive;
+      shown[i] = record.primitive.show ? 1 : 0;
+    }
+    state.cullBuffer = buffer;
+    state.cullMatch = match;
+    state.cullShown = shown;
+    state.pointPrimitives = primitives;
+    state.lastCullCamera = null;
+  }
+
+  /**
+   * Applies every active filter in one pass. No primitives are created or
+   * removed here: records flip `matchesFilter`, hidden points stop drawing, and
+   * the typed cull buffer restores the horizon. Switching region, category,
+   * search or favorite view is therefore O(pins) with no GC churn.
+   */
+  function applyFilters() {
+    const started = performance.now();
+    const counts = new Map();
+    let shown = 0;
+    for (const camera of state.cameras) {
+      const key = camera.pack || '';
+      let count = counts.get(key);
+      if (!count) {
+        count = {
+          total: 0,
+          live: 0,
+          still: 0,
+          matching: 0,
+          liveMatching: 0,
+          stillMatching: 0,
+        };
+        counts.set(key, count);
+      }
+      count.total++;
+      if (camera.videoUrl) count.live++;
+      else count.still++;
+      const match = cameraMatches(camera);
+      if (match) {
+        shown++;
+        count.matching++;
+        if (camera.videoUrl) count.liveMatching++;
+        else count.stillMatching++;
+      }
+      const record = state.recordById.get(camera.id);
+      if (record) {
+        record.matchesFilter = match;
+        if (state.cullMatch) state.cullMatch[record.index] = match ? 1 : 0;
+        if (!match) {
+          record.primitive.show = false;
+          if (state.cullShown) state.cullShown[record.index] = 0;
+        }
+      }
+    }
+    state.packCounts = counts;
+    state.matchCount = shown;
+    state.lastCullCamera = null;
+    refreshHorizonCulling(true);
     updateCountLabel();
+    updateCameraButton();
+    clearThumbs();
+    state.lastFilterMs = performance.now() - started;
+    dispatchCameras();
   }
 
   /**
@@ -478,26 +720,49 @@
    *
    * Only needed because the pins are always-on-top: with the depth test off,
    * London's whole cluster would otherwise shine through the globe from a US
-   * viewpoint. Pure math over a few thousand points, on the same ~8Hz throttle
-   * as the thumbnails and after every rebuild.
+   * viewpoint. The loop reads a flat Float64Array and never allocates, so the
+   * 25k–40k pin case stays a small fraction of a frame.
    */
-  function refreshHorizonCulling() {
+  function refreshHorizonCulling(force = false) {
     const viewer = state.viewer;
-    if (!viewer || !state.pointRecords.length) return;
+    if (!viewer || !state.pointRecords.length || !state.cullBuffer) return;
     const eye = viewer.camera.positionWC;
-    // The camera position alone decides which points are over the horizon;
-    // skip the loop entirely while the camera is still. This used to rebuild
-    // an EllipsoidalOccluder and touch all 12k pins every 120 ms.
-    if (state.lastCullCamera && Cesium.Cartesian3.equals(eye, state.lastCullCamera)) {
+    if (!force && state.lastCullCamera && Cesium.Cartesian3.equals(eye, state.lastCullCamera)) {
       return;
     }
-    if (!state.lastCullCamera) state.lastCullCamera = new Cesium.Cartesian3();
+    state.lastCullCamera = state.lastCullCamera || new Cesium.Cartesian3();
     Cesium.Cartesian3.clone(eye, state.lastCullCamera);
-    for (const record of state.pointRecords) {
-      const visible =
-        Cesium.Cartesian3.dot(record.position, eye) >= record.positionSquared;
-      if (record.primitive.show !== visible) record.primitive.show = visible;
+
+    const started = performance.now();
+    const buffer = state.cullBuffer;
+    const match = state.cullMatch;
+    const shown = state.cullShown;
+    const primitives = state.pointPrimitives;
+    const count = primitives.length;
+    const ex = eye.x;
+    const ey = eye.y;
+    const ez = eye.z;
+    let visible = 0;
+    for (let i = 0; i < count; i++) {
+      if (!match[i]) {
+        if (shown[i]) {
+          primitives[i].show = false;
+          shown[i] = 0;
+        }
+        continue;
+      }
+      const offset = i * 4;
+      const inFront = buffer[offset] * ex + buffer[offset + 1] * ey + buffer[offset + 2] * ez >=
+        buffer[offset + 3];
+      if (inFront) visible++;
+      const flag = inFront ? 1 : 0;
+      if (shown[i] !== flag) {
+        primitives[i].show = inFront;
+        shown[i] = flag;
+      }
     }
+    state.visibleCount = visible;
+    state.lastCullMs = performance.now() - started;
   }
 
   /** Tells the user how many of the loaded cameras are currently drawn. */
@@ -505,7 +770,7 @@
     const hint = document.getElementById('hint');
     if (!hint) return;
     const total = state.cameras.length;
-    const shown = state.points ? state.points.length : 0;
+    const shown = state.matchCount;
     if (total === 0) {
       hint.textContent = 'Loading cameras…';
       return;
@@ -525,6 +790,48 @@
           ? ' still cameras'
           : ' of ' + total + ' cameras';
     hint.textContent = shown + scope + ' shown  ·  tap a dot or thumbnail';
+  }
+
+  function formatCount(value) {
+    if (value >= 1_000_000) return (value / 1_000_000).toFixed(1) + 'M';
+    if (value >= 1000) return (value / 1000).toFixed(1) + 'K';
+    return String(value);
+  }
+
+  function updateCameraButton() {
+    const button = document.getElementById('camerasBtn');
+    if (!button) return;
+    const count = document.getElementById('camerasBtnCount');
+    if (count) count.textContent = formatCount(state.matchCount);
+    const narrow =
+      state.region !== 'world' ||
+      state.category !== 'all' ||
+      state.cameraType !== 'all' ||
+      !!state.cameraSearch ||
+      state.favoritesOnly ||
+      !!state.near;
+    button.classList.toggle('filtered', narrow);
+  }
+
+  function dispatchCameras() {
+    try {
+      window.dispatchEvent(new CustomEvent('gev:cameras'));
+    } catch (error) {
+      /* old WebView without CustomEvent */
+    }
+  }
+
+  function updateCredits() {
+    const host = document.getElementById('creditsCamera');
+    if (!host) return;
+    const seen = new Set();
+    const credits = [];
+    for (const pack of state.packs) {
+      if (!pack.credit || seen.has(pack.credit)) continue;
+      seen.add(pack.credit);
+      credits.push(pack.credit);
+    }
+    host.textContent = credits.length ? credits.join('  ·  ') : 'loading camera packs…';
   }
 
   function wirePicking(viewer) {
@@ -778,7 +1085,8 @@
       card.dataset.live = '1';
       const live = document.createElement('div');
       live.className = 'thumb-live';
-      live.textContent = 'LIVE';
+      live.textContent = camera.pack === 'insecam' ? 'IP CAM' : 'LIVE';
+      if (camera.pack === 'insecam') live.style.background = '#ff2e93';
       card.appendChild(live);
     }
 
@@ -834,7 +1142,16 @@
       timer = setTimeout(() => {
         const panel = document.getElementById('layersPanel');
         const servicePanel = document.getElementById('serviceWatchPanel');
-        if ((panel && !panel.hidden) || (servicePanel && !servicePanel.hidden)) return;
+        const searchPanel = document.getElementById('searchPanel');
+        const camerasPanel = document.getElementById('camerasPanel');
+        if (
+          (panel && !panel.hidden) ||
+          (servicePanel && !servicePanel.hidden) ||
+          (searchPanel && !searchPanel.hidden) ||
+          (camerasPanel && !camerasPanel.hidden)
+        ) {
+          return;
+        }
         hud.classList.add('idle');
       }, IDLE_MS);
     };
@@ -846,28 +1163,6 @@
     wake();
   }
 
-  function renderPackChips() {
-    const host = document.getElementById('packs');
-    if (!host) return;
-    host.textContent = '';
-    for (const pack of state.packs) {
-      const chip = document.createElement('button');
-      chip.className = 'chip' + (state.hidden.has(pack.key) ? '' : ' on');
-      const dot = document.createElement('span');
-      dot.className = 'dot';
-      dot.style.background = colorFor(pack.key);
-      chip.appendChild(dot);
-      chip.appendChild(document.createTextNode(pack.label));
-      chip.addEventListener('click', () => {
-        if (state.hidden.has(pack.key)) state.hidden.delete(pack.key);
-        else state.hidden.add(pack.key);
-        renderPackChips();
-        rebuildPoints();
-      });
-      host.appendChild(chip);
-    }
-  }
-
   function renderLayers() {
     const cameras = document.getElementById('layerCameras');
     const planes = document.getElementById('layerPlanes');
@@ -875,24 +1170,20 @@
     if (cameras) cameras.setAttribute('aria-pressed', String(state.camerasOn));
     if (planes) planes.setAttribute('aria-pressed', String(state.planesOn));
     if (satellites) satellites.setAttribute('aria-pressed', String(state.satellitesOn));
-    for (const button of document.querySelectorAll('#layerType button')) {
-      button.classList.toggle('on', button.dataset.type === state.cameraType);
-    }
   }
 
   function setCamerasOn(on) {
     state.camerasOn = !!on;
     renderLayers();
-    clearThumbs();
-    rebuildPoints();
+    applyFilters();
   }
 
   function setCameraType(type) {
     if (type !== 'all' && type !== 'still' && type !== 'live') return;
     state.cameraType = type;
+    state.favoritesOnly = false;
     renderLayers();
-    clearThumbs();
-    rebuildPoints();
+    applyFilters();
   }
 
   function wireLayers() {
@@ -908,6 +1199,14 @@
         const serviceButton = document.getElementById('serviceWatchBtn');
         if (servicePanel) servicePanel.hidden = true;
         if (serviceButton) serviceButton.setAttribute('aria-expanded', 'false');
+        const searchPanel = document.getElementById('searchPanel');
+        const searchButton = document.getElementById('searchBtn');
+        if (searchPanel) searchPanel.hidden = true;
+        if (searchButton) searchButton.setAttribute('aria-expanded', 'false');
+        const camerasPanel = document.getElementById('camerasPanel');
+        const camerasButton = document.getElementById('camerasBtn');
+        if (camerasPanel) camerasPanel.hidden = true;
+        if (camerasButton) camerasButton.setAttribute('aria-expanded', 'false');
       }
       wakeHud();
     };
@@ -943,9 +1242,6 @@
       });
     }
 
-    for (const typeButton of document.querySelectorAll('#layerType button')) {
-      typeButton.addEventListener('click', () => setCameraType(typeButton.dataset.type));
-    }
   }
 
   function fail(message) {
@@ -956,7 +1252,6 @@
 
   // ── Lock-on / chase ────────────────────────────────────────────────────────
 
-  const chaseScratch = {
   const chaseScratch = {
     transform: new Cesium.Matrix4(),
     offset: new Cesium.Cartesian3(),
@@ -1092,6 +1387,261 @@
       }
     }
   }
+
+  // ── Camera browser support ─────────────────────────────────────────────────
+
+  function setCameraFilters(patch) {
+    const next = patch && typeof patch === 'object' ? patch : {};
+    if ('region' in next) {
+      state.region = ['world', 'europe', 'na', 'apac', 'near'].includes(next.region)
+        ? next.region
+        : 'world';
+      if (state.region !== 'near') state.near = null;
+    }
+    if ('category' in next) {
+      state.category = ['all', 'traffic', 'scenic', 'weather', 'nature'].includes(next.category)
+        ? next.category
+        : 'all';
+    }
+    if ('search' in next) {
+      state.cameraSearch = String(next.search || '').trim().toLowerCase();
+    }
+    if ('favoritesOnly' in next) state.favoritesOnly = !!next.favoritesOnly;
+    if ('type' in next) {
+      state.cameraType = ['all', 'live', 'still'].includes(next.type) ? next.type : 'all';
+    }
+    if ('near' in next) {
+      const near = next.near;
+      if (near && isFinite(near.lat) && isFinite(near.lon)) {
+        state.near = {
+          lat: Number(near.lat),
+          lon: Number(near.lon),
+          radiusKm: Math.max(1, Number(near.radiusKm) || 100),
+        };
+        state.region = 'near';
+      } else {
+        state.near = null;
+        if (state.region === 'near') state.region = 'world';
+      }
+    }
+    applyFilters();
+    return cameraStats();
+  }
+
+  function cameraPacks() {
+    return state.packs.map((pack) => {
+      const count = state.packCounts.get(pack.key) || {};
+      return {
+        key: pack.key,
+        label: pack.label,
+        credit: pack.credit,
+        region: pack.region,
+        category: pack.category,
+        centerLat: pack.centerLat,
+        centerLon: pack.centerLon,
+        flyHeightM: pack.flyHeightM,
+        total: count.total || 0,
+        // Under a region tab these counts are the cameras of this pack that
+        // fall inside that region, not the pack's world-wide totals.
+        live: count.liveMatching || 0,
+        still: count.stillMatching || 0,
+        matching: count.matching || 0,
+        on: !state.hidden.has(pack.key),
+        color: colorFor(pack.key),
+      };
+    });
+  }
+
+  function cameraStats() {
+    let live = 0;
+    let still = 0;
+    let activePacks = 0;
+    for (const count of state.packCounts.values()) {
+      live += count.live;
+      still += count.still;
+      if (count.total > 0) activePacks++;
+    }
+    return {
+      total: state.cameras.length,
+      shown: state.matchCount,
+      visiblePins: state.visibleCount,
+      live,
+      still,
+      packs: state.packs.length,
+      activePacks,
+      region: state.region,
+      category: state.category,
+      type: state.cameraType,
+      search: state.cameraSearch,
+      favoritesOnly: state.favoritesOnly,
+      favorites: state.favorites.size,
+      near: state.near,
+      cullMs: state.lastCullMs,
+      filterMs: state.lastFilterMs,
+      camerasOn: state.camerasOn,
+    };
+  }
+
+  function favoriteCameras(limit = 100) {
+    const rows = [];
+    for (const camera of state.cameras) {
+      if (!state.favorites.has(camera.id)) continue;
+      if (!cameraMatches(camera)) continue;
+      rows.push({
+        id: camera.id,
+        name: camera.name,
+        pack: camera.pack,
+        category: camera._category,
+        videoUrl: camera.videoUrl || '',
+        lat: camera.lat,
+        lon: camera.lon,
+      });
+    }
+    return rows.slice(0, Math.max(1, Math.min(300, Number(limit) || 100)));
+  }
+
+  function nearbyCameras(limit = 40) {
+    if (!state.near) return [];
+    const rows = [];
+    for (const camera of state.cameras) {
+      if (!cameraMatches(camera)) continue;
+      rows.push({
+        id: camera.id,
+        name: camera.name,
+        pack: camera.pack,
+        category: camera._category,
+        videoUrl: camera.videoUrl || '',
+        lat: camera.lat,
+        lon: camera.lon,
+        distanceKm: cameraDistanceKm(camera),
+      });
+    }
+    rows.sort((a, b) => a.distanceKm - b.distanceKm);
+    return rows.slice(0, Math.max(1, Math.min(200, Number(limit) || 40)));
+  }
+
+  function randomVisibleCamera() {
+    const matches = state.cameras.filter((camera) => cameraMatches(camera));
+    const preferred = matches.filter(
+      (camera) =>
+        camera.videoUrl || camera._category === 'scenic' || camera._category === 'nature',
+    );
+    const pool = preferred.length ? preferred : matches;
+    if (!pool.length) return null;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  /**
+   * Seed for the native Ops Wall. `current` follows the visible/filtered view;
+   * `favs` ignores the active region so FAVS is always a favourites quick-fill;
+   * `random` shuffles the current view. The pool lets the wall's per-tile ↻
+   * stay inside the same search/region rather than jumping to another pack.
+   */
+  function opsWallSeed(mode = 'current', currentId = '') {
+    const requested = String(mode || 'current');
+    let candidates = state.cameras.filter((camera) =>
+      requested === 'favs'
+        ? state.favorites.has(camera.id)
+        : cameraMatches(camera),
+    );
+    if (requested === 'near' && state.near) {
+      candidates = candidates.slice().sort(
+        (left, right) => cameraDistanceKm(left) - cameraDistanceKm(right),
+      );
+    }
+
+    const current = state.cameras.find((camera) => camera.id === currentId);
+    if (current && !candidates.includes(current)) candidates = [current, ...candidates];
+
+    const unique = [];
+    const seen = new Set();
+    for (const camera of candidates) {
+      if (seen.has(camera.id)) continue;
+      seen.add(camera.id);
+      unique.push(camera);
+    }
+
+    // Alternate live and still tiles when both exist. This keeps the wall
+    // useful as an ops monitor while still allowing the current pinned camera
+    // to be a snapshot feed.
+    const live = unique.filter((camera) => !!camera.videoUrl);
+    const still = unique.filter((camera) => !camera.videoUrl);
+    const ordered = [];
+    for (let index = 0; index < Math.max(live.length, still.length); index++) {
+      if (live[index]) ordered.push(live[index]);
+      if (still[index]) ordered.push(still[index]);
+    }
+    if (requested === 'random') {
+      for (let index = ordered.length - 1; index > 0; index--) {
+        const swap = Math.floor(Math.random() * (index + 1));
+        const value = ordered[index];
+        ordered[index] = ordered[swap];
+        ordered[swap] = value;
+      }
+    }
+
+    const ids = [];
+    if (current) ids.push(current.id);
+    for (const camera of ordered) {
+      if (ids.length >= 4) break;
+      if (!ids.includes(camera.id)) ids.push(camera.id);
+    }
+    return {
+      ids: ids.slice(0, 4),
+      pool: unique.slice(0, 96).map((camera) => camera.id),
+    };
+  }
+
+  function mapCenter() {
+    const viewer = state.viewer;
+    if (!viewer) return { lat: 0, lon: 0 };
+    const cartographic = viewer.camera.positionCartographic;
+    return {
+      lat: Cesium.Math.toDegrees(cartographic.latitude),
+      lon: Cesium.Math.toDegrees(cartographic.longitude),
+    };
+  }
+
+  function flyToPack(key) {
+    const pack = state.packs.find((entry) => entry.key === key);
+    if (!pack || !state.viewer) return false;
+    stopChase();
+    state.viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(
+        pack.centerLon,
+        pack.centerLat,
+        pack.flyHeightM,
+      ),
+      duration: 1.8,
+    });
+    return true;
+  }
+
+  function openCameraAndFly(id) {
+    const camera = state.cameras.find((entry) => entry.id === id);
+    if (!camera) return false;
+    stopChase();
+    if (state.viewer) {
+      state.viewer.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(camera.lon, camera.lat, 2_500),
+        duration: 1.2,
+      });
+    }
+    const api = bridge();
+    if (api && typeof api.openCamera === 'function') api.openCamera(id);
+    return true;
+  }
+
+  function sendOpsWallToNative(payload) {
+    const api = bridge();
+    if (!api || typeof api.openOpsWall !== 'function') return false;
+    api.openOpsWall(
+      JSON.stringify({
+        ids: Array.isArray(payload && payload.ids) ? payload.ids.slice(0, 4) : [],
+        pool: Array.isArray(payload && payload.pool) ? payload.pool.slice(0, 96) : [],
+      }),
+    );
+    return true;
   }
 
   // ── API used by Kotlin ─────────────────────────────────────────────────────
@@ -1102,18 +1652,117 @@
     },
     setPacks(packs) {
       state.packs = Array.isArray(packs) ? packs : [];
-      renderPackChips();
+      state.packByKey = new Map(state.packs.map((pack) => [pack.key, pack]));
+      decorateCameras();
+      updateCredits();
+      applyFilters();
     },
     setCameras(cameras) {
       state.cameras = Array.isArray(cameras) ? cameras : [];
+      state.cameraIds = new Set(state.cameras.map((camera) => camera.id));
+      decorateCameras();
       rebuildPoints();
       log('cameras: ' + state.cameras.length);
+    },
+    addCameras(cameras) {
+      addCameras(cameras);
     },
     setCameraLayer(on) {
       setCamerasOn(!!on);
     },
     setCameraFilter(type) {
       setCameraType(type);
+    },
+    /** Drawer filters: region, category, search, favoritesOnly, type, near. */
+    setCameraFilters(patch) {
+      return setCameraFilters(patch);
+    },
+    cameraPacks() {
+      return cameraPacks();
+    },
+    cameraStats() {
+      return cameraStats();
+    },
+    nearbyCameras(limit) {
+      return nearbyCameras(limit);
+    },
+    favoriteCameras(limit) {
+      return favoriteCameras(limit);
+    },
+    randomCamera() {
+      const camera = randomVisibleCamera();
+      if (!camera) return null;
+      return {
+        id: camera.id,
+        name: camera.name,
+        pack: camera.pack,
+        lat: camera.lat,
+        lon: camera.lon,
+        live: !!camera.videoUrl,
+      };
+    },
+    opsWallSeed(mode, currentId) {
+      return opsWallSeed(mode, currentId);
+    },
+    openOpsWall(payload) {
+      return sendOpsWallToNative(payload);
+    },
+    openCamera(id) {
+      return openCameraAndFly(id);
+    },
+    flyToPack(key) {
+      return flyToPack(key);
+    },
+    setPackEnabled(key, on) {
+      if (!key) return;
+      if (on) state.hidden.delete(key);
+      else state.hidden.add(key);
+      applyFilters();
+    },
+    setAllPacks(on) {
+      if (on) state.hidden.clear();
+      else for (const pack of state.packs) state.hidden.add(pack.key);
+      applyFilters();
+    },
+    onlyPack(key) {
+      state.hidden.clear();
+      for (const pack of state.packs) {
+        if (pack.key !== key) state.hidden.add(pack.key);
+      }
+      state.cameraType = 'all';
+      state.favoritesOnly = false;
+      applyFilters();
+    },
+    isCameraFavorite(id) {
+      return state.favorites.has(id);
+    },
+    toggleCameraFavorite(id) {
+      if (!id) return false;
+      if (state.favorites.has(id)) state.favorites.delete(id);
+      else state.favorites.add(id);
+      saveFavoriteIds();
+      applyFilters();
+      return state.favorites.has(id);
+    },
+    setCameraFavorites(ids) {
+      state.favorites = new Set(
+        (Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string'),
+      );
+      saveFavoriteIds();
+      applyFilters();
+    },
+    mapCenter() {
+      return mapCenter();
+    },
+    benchmarkHorizon(iterations) {
+      const count = Math.max(1, Math.min(200, Number(iterations) || 30));
+      const started = performance.now();
+      for (let i = 0; i < count; i++) refreshHorizonCulling(true);
+      return {
+        iterations: count,
+        pins: state.pointRecords.length,
+        avgMs: (performance.now() - started) / count,
+      };
     },
     resetView() {
       stopChase();
@@ -1156,6 +1805,36 @@
     chaseStats() {
       return { active: state.chase.active, id: state.chase.id };
     },
+    /** Read-only local camera search used by the command panel. */
+    searchCameras(q, limit = 4) {
+      const needle = String(q || '').trim().toLowerCase();
+      if (needle.length < 2) return [];
+      const score = (text) => {
+        const value = String(text || '').toLowerCase();
+        if (!value.includes(needle)) return -1;
+        return value.startsWith(needle) ? 0 : 1;
+      };
+      const matches = [];
+      for (const camera of state.cameras) {
+        const byName = score(camera.name);
+        const byPack = score(camera.pack);
+        if (byName < 0 && byPack < 0) continue;
+        matches.push({
+          camera,
+          rank: Math.min(byName < 0 ? 9 : byName, byPack < 0 ? 9 : byPack),
+        });
+      }
+      matches.sort((a, b) => a.rank - b.rank);
+      const max = Math.max(1, Number(limit) || 4);
+      return matches.slice(0, max).map(({ camera }) => ({
+        id: camera.id,
+        name: camera.name || camera.id,
+        pack: camera.pack || '',
+        lat: camera.lat,
+        lon: camera.lon,
+        live: !!camera.videoUrl,
+      }));
+    },
     /**
      * Fly to a point. Not used by the UI — it is the hook the device test does
      * its screenshot checks through, where dragging the globe is impractical.
@@ -1176,11 +1855,19 @@
       const base = layers && layers.length ? layers.get(0) : null;
       return {
         loaded: state.cameras.length,
-        drawn: state.points ? state.points.length : 0,
+        drawn: state.matchCount,
+        shown: state.matchCount,
+        visiblePins: state.visibleCount,
         packs: state.packs.length,
         hidden: Array.from(state.hidden),
         camerasOn: state.camerasOn,
         cameraType: state.cameraType,
+        region: state.region,
+        category: state.category,
+        near: state.near,
+        cullMs: state.lastCullMs,
+        filterMs: state.lastFilterMs,
+        favorites: state.favorites.size,
         satellitesOn: state.satellitesOn,
         liveCameras: state.cameras.filter((camera) => !!camera.videoUrl).length,
         stillCameras: state.cameras.filter((camera) => !camera.videoUrl).length,
@@ -1204,6 +1891,16 @@
 
   const resetButton = document.getElementById('reset');
   if (resetButton) resetButton.addEventListener('click', () => window.GEVLite.resetView());
+
+  const creditsButton = document.getElementById('creditsBtn');
+  const creditsBox = document.getElementById('credits');
+  if (creditsButton && creditsBox) {
+    creditsButton.addEventListener('click', () => {
+      const open = creditsBox.hidden;
+      creditsBox.hidden = !open;
+      creditsButton.setAttribute('aria-expanded', String(open));
+    });
+  }
 
   const locateButton = document.getElementById('locate');
   if (locateButton) {

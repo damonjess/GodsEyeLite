@@ -53,18 +53,23 @@
     // the scale here gives them a little extra presence on a phone screen.
     modelUrl: 'plane.glb',
     modelScale: 2.4,
-    modelMax: 50,
-    // While the camera moves, only the nearest few get expensive 3D models;
-    // the rest keep their icons. At rest the whole visible set is 3D.
-    modelMovingMax: 18,
+    // Fixed pool sizes: sticky assignment means a pan no longer needs a
+    // shrunken pool, and every slot is warmed before it can be used.
+    modelMax: 24,
     modelRangeM: 100_000,
     modelMinPixels: 64,
     heliModelUrl: 'helicopter.glb',
     heliModelScale: 2.2,
-    heliModelMax: 20,
-    heliMovingMax: 4,
+    heliModelMax: 10,
     heliModelRangeM: 100_000,
     heliModelMinPixels: 80,
+    fighterModelUrl: 'fighter.glb',
+    fighterModelScale: 2.8,
+    fighterModelMax: 6,
+    policeHeliUrl: 'heli_police.glb',
+    medevacHeliUrl: 'heli_medevac.glb',
+    serviceHeliScale: 2.3,
+    serviceHeliMax: 4,
     // Contrail: only high, fast jets. The line is dead-reckoned backwards from
     // the current position, so it follows the plane between polls.
     contrailMinAltM: 7600,
@@ -112,11 +117,18 @@
     dropLine: null,
     pool: [],
     heliPool: [],
+    fighterPool: [],
+    policeHeliPool: [],
+    medevacHeliPool: [],
     chips: null,
     labels: null,
     details: new Map(),
     lastReqMs: 0,
     lastStepMs: 0,
+    warmQueue: [],
+    warming: null,
+    warmFrames: 0,
+    stepError: '',
     pollTimer: null,
     moveTimer: null,
     statusNote: '',
@@ -292,7 +304,9 @@
   const iconCache = new Map();
   const QUAD_TYPES = new Set(['A388', 'B744', 'B748', 'A343', 'A346', 'C17', 'A400', 'C130']);
   const PROP_TYPES = new Set(['DH8D', 'AT72', 'AT76', 'AT45', 'SF34', 'C172', 'PC12']);
-  const FIGHTER_TYPES = new Set(['EUFI', 'F35']);
+  const FIGHTER_TYPES = new Set([
+    'EUFI', 'F35', 'F15', 'F16', 'F18', 'FA18', 'F22', 'HAWK', 'T38', 'TOR', 'RFAL', 'GRIP',
+  ]);
 
   // Rotorcraft designators cover the common civil and military types, including
   // the AW169 in the screenshot. ADS-B category A7 is the authoritative signal;
@@ -961,9 +975,9 @@
         text-shadow: 0 0 6px rgba(57, 255, 158, 0.45), 0 1px 2px rgba(0, 0, 0, 0.9);
       }
       #cockpitHud .ch-hdg {
-        position: absolute; top: 56px; left: 50%; transform: translateX(-50%);
+        position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
         padding: 3px 10px; border: 1px solid rgba(57, 255, 158, 0.65);
-        background: rgba(4, 14, 10, 0.45); font-size: 12px; font-weight: 700; letter-spacing: 1.5px;
+        background: rgba(4, 14, 10, 0.55); font-size: 12px; font-weight: 700; letter-spacing: 1.5px;
       }
       #cockpitHud .ch-center {
         position: absolute; left: 50%; top: 46%; width: 150px; height: 90px;
@@ -989,6 +1003,31 @@
       #cockpitHud .ch-val { font-size: 14px; font-weight: 700; }
       #cockpitHud .ch-lbl { font-size: 8px; opacity: 0.8; letter-spacing: 1px; }
       #cockpitHud .ch-vsi { font-size: 9px; margin-top: 2px; opacity: 0.9; }
+      /* Cockpit mode strips the chrome back to the windshield: the pack chips
+         behind #hud and the flight card would otherwise cover the sky, and the
+         heading chip used to collide with the chips row. */
+      body.cockpit-active #hud {
+        opacity: 0 !important;
+        pointer-events: none !important;
+        visibility: hidden !important;
+      }
+      /* Chips and buttons set pointer-events: auto themselves, so hiding the
+         container is not enough: an invisible row would still eat taps meant
+         for the sky (and the tap-to-exit gesture). */
+      body.cockpit-active #hud * {
+        pointer-events: none !important;
+        visibility: hidden !important;
+      }
+      body.cockpit-active #flightCard {
+        display: none !important;
+      }
+      #cockpitHud .ch-exit {
+        position: absolute; left: 50%; bottom: 26px; transform: translateX(-50%);
+        pointer-events: auto;
+        background: rgba(4, 14, 10, 0.72); border: 1px solid rgba(57, 255, 158, 0.8);
+        color: #39ff9e; border-radius: 5px; padding: 6px 14px;
+        font: 700 10px monospace; letter-spacing: 1.2px;
+      }
     `;
     document.head.appendChild(style);
 
@@ -1050,9 +1089,14 @@
         <div class="ch-lbl">ALTITUDE</div>
         <div class="ch-val" id="chAlt">0 FT</div>
         <div class="ch-vsi" id="chVsi">0 FPM</div>
-      </div>`;
+      </div>
+      <button class="ch-exit" id="chExit" type="button">EXIT COCKPIT</button>`;
     document.body.appendChild(hud);
     state.ui.cockpitHud = hud;
+    document.getElementById('chExit').addEventListener('click', () => {
+      const api = window.GEVLite;
+      if (api && typeof api.stopChase === 'function') api.stopChase();
+    });
     // Planespotters asks that the photo links to its page. The link opens in
     // the phone's browser (Kotlin checks the host), never inside the globe.
     document.getElementById('fcPhotoBox').addEventListener('click', (event) => {
@@ -1226,6 +1270,14 @@
       const layersButton = document.getElementById('layersBtn');
       if (layersPanel) layersPanel.hidden = true;
       if (layersButton) layersButton.setAttribute('aria-expanded', 'false');
+      const searchPanel = document.getElementById('searchPanel');
+      const searchButton = document.getElementById('searchBtn');
+      if (searchPanel) searchPanel.hidden = true;
+      if (searchButton) searchButton.setAttribute('aria-expanded', 'false');
+      const camerasPanel = document.getElementById('camerasPanel');
+      const camerasButton = document.getElementById('camerasBtn');
+      if (camerasPanel) camerasPanel.hidden = true;
+      if (camerasButton) camerasButton.setAttribute('aria-expanded', 'false');
       refreshServiceWatch();
     }
   }
@@ -1917,7 +1969,10 @@
     for (let i = 0; i < count; i++) {
       Cesium.Model.fromGltfAsync({
         url,
-        show: false,
+        // Never hidden after load: toggling show makes Cesium relink the
+        // model's shader program, which blocks the main thread for hundreds
+        // of milliseconds. Unused slots are parked inside the globe instead.
+        show: true,
         scale,
         minimumPixelSize,
         // Keep each model's own livery (white/red helicopter, white airliner)
@@ -1945,12 +2000,42 @@
             if (model.ready) play();
             else model.readyEvent.addEventListener(play);
           }
-          pool.push({ model, hex: null });
+          const enqueue = () => {
+            const entry = { model, hex: null, matrix: null, warmed: false };
+            pool.push(entry);
+            state.warmQueue.push(entry);
+          };
+          // fromGltfAsync can resolve before the model is ready, and a model
+          // has no draw commands to warm until it is.
+          if (model.ready) enqueue();
+          else model.readyEvent.addEventListener(enqueue);
         })
         .catch((error) => {
           if (i === 0) log(`${label} 3D model unavailable, using icons only: ` + (error && error.message));
         });
     }
+  }
+
+  function allPools() {
+    return [
+      state.pool,
+      state.heliPool,
+      state.fighterPool,
+      state.policeHeliPool,
+      state.medevacHeliPool,
+    ];
+  }
+
+  function isFighterModel(rec) {
+    return !rec.heli && FIGHTER_TYPES.has(String(rec.type || '').toUpperCase());
+  }
+
+  function isPoliceHeli(rec) {
+    return !!rec.heli && String(rec.emergencyReason || '').toUpperCase() === 'POLICE';
+  }
+
+  function isMedevacHeli(rec) {
+    return !!rec.heli && String(rec.emergencyReason || '').toUpperCase() === 'MEDICAL';
   }
 
   function initModelPool() {
@@ -1960,6 +2045,18 @@
     loadModelPool(
       state.heliPool, CFG.heliModelUrl, CFG.heliModelMax, CFG.heliModelScale, CFG.heliModelMinPixels,
       'helicopter', true,
+    );
+    loadModelPool(
+      state.fighterPool, CFG.fighterModelUrl, CFG.fighterModelMax, CFG.fighterModelScale,
+      CFG.modelMinPixels, 'fighter', true,
+    );
+    loadModelPool(
+      state.policeHeliPool, CFG.policeHeliUrl, CFG.serviceHeliMax, CFG.serviceHeliScale,
+      CFG.heliModelMinPixels, 'police heli', true,
+    );
+    loadModelPool(
+      state.medevacHeliPool, CFG.medevacHeliUrl, CFG.serviceHeliMax, CFG.serviceHeliScale,
+      CFG.heliModelMinPixels, 'medevac heli', true,
     );
   }
 
@@ -1992,56 +2089,140 @@
     return ranked;
   }
 
-  /** Gives a pool's models to the closest matching aircraft. */
-  function assignModelsToPool(pool, ranked, matching, rangeM, limit) {
-    if (!pool.length) return;
-    const near = ranked.filter((n) => matching(n.rec) && n.d <= rangeM && n.rec.hex !== state.cockpitHex);
-    const count = Math.min(pool.length, limit == null ? pool.length : limit);
-    const want = new Set(near.slice(0, count).map((n) => n.rec.hex));
+  // A slot is kept until its aircraft drifts this far past the model range,
+  // so boundary jitter does not swap models and force a shader rebuild.
+  const KEEP_RANGE_FACTOR = 1.15;
 
-    // Free models whose aircraft is no longer among the nearest.
-    for (const entry of pool) {
-      if (entry.hex && !want.has(entry.hex)) releaseEntry(entry);
+  /**
+   * Gives each pool's models to aircraft and keeps them there. Everyone in
+   * `ranked` is on screen and passes the filter, so losing an entry means the
+   * aircraft disappeared, was filtered out or entered the cockpit.
+   */
+  function assignModelsToPool(pool, ranked, matching, rangeM) {
+    if (!pool.length) return;
+    const eye = state.viewer.camera.positionWC;
+    const eligible = new Map();
+    for (const item of ranked) {
+      if (item.rec.hex === state.cockpitHex) continue;
+      if (!matching(item.rec)) continue;
+      eligible.set(item.rec.hex, item.d);
     }
-    // Hand free models to aircraft that do not have one yet.
-    for (const hex of want) {
-      if (pool.some((e) => e.hex === hex)) continue;
-      const entry = pool.find((e) => !e.hex);
-      if (!entry) break;
-      const rec = state.byHex.get(hex);
-      entry.hex = hex;
-      entry.model.show = true;
-      entry.model.color = Cesium.Color.WHITE;
+
+    // Retention is deliberately not tied to the view. An aircraft that slides
+    // off the screen edge is still near and still banded, and releasing it
+    // would park and re-show a model every time the camera pans, which is the
+    // shader relink this whole pool exists to avoid.
+    for (const entry of pool) {
+      if (!entry.hex) continue;
+      const rec = state.byHex.get(entry.hex);
+      let distance = Infinity;
+      if (rec && rec.cart) distance = Cesium.Cartesian3.distance(eye, rec.cart);
+      const keep =
+        rec &&
+        rec.visible &&
+        matching(rec) &&
+        rec.hex !== state.cockpitHex &&
+        distance <= rangeM * KEEP_RANGE_FACTOR;
+      if (!keep) releaseEntry(entry);
+    }
+
+    const free = pool.filter((entry) => !entry.hex && entry.warmed);
+    if (!free.length) return;
+    for (const item of ranked) {
+      if (!free.length) break;
+      const rec = item.rec;
+      if (!eligible.has(rec.hex) || item.d > rangeM) continue;
+      if (rec.hasModel || rec.hex === state.cockpitHex) continue;
+      const entry = free.shift();
+      entry.hex = rec.hex;
       rec.hasModel = true;
-      try {
-        entry.model.id = 'flight:' + hex; // so a tap on the model selects it
-      } catch (error) {
-        /* picking falls back to the icon */
-      }
       rec.bb.show = false;
     }
   }
 
   function assignModels(ranked) {
-    const moving = !!(
-      window.GEVLite &&
-      typeof window.GEVLite.isMoving === 'function' &&
-      window.GEVLite.isMoving()
+    const hasFighters = state.fighterPool.length > 0;
+    const hasPolice = state.policeHeliPool.length > 0;
+    const hasMedevac = state.medevacHeliPool.length > 0;
+
+    assignModelsToPool(
+      state.fighterPool,
+      ranked,
+      (rec) => isFighterModel(rec),
+      CFG.modelRangeM,
     );
     assignModelsToPool(
       state.pool,
       ranked,
-      (rec) => !rec.heli,
+      (rec) => !rec.heli && (!hasFighters || !isFighterModel(rec)),
       CFG.modelRangeM,
-      moving ? CFG.modelMovingMax : state.pool.length,
+    );
+    assignModelsToPool(
+      state.policeHeliPool,
+      ranked,
+      (rec) => isPoliceHeli(rec),
+      CFG.heliModelRangeM,
+    );
+    assignModelsToPool(
+      state.medevacHeliPool,
+      ranked,
+      (rec) => isMedevacHeli(rec),
+      CFG.heliModelRangeM,
     );
     assignModelsToPool(
       state.heliPool,
       ranked,
-      (rec) => !!rec.heli,
+      (rec) =>
+        !!rec.heli &&
+        (!hasPolice || !isPoliceHeli(rec)) &&
+        (!hasMedevac || !isMedevacHeli(rec)),
       CFG.heliModelRangeM,
-      moving ? CFG.heliMovingMax : state.heliPool.length,
     );
+  }
+
+  const warmPosition = new Cesium.Cartesian3();
+  const warmMatrix = new Cesium.Matrix4();
+  const warmScale = new Cesium.Cartesian3(0.0001, 0.0001, 0.0001);
+
+  /** Parked inside the globe: invisible, but never hidden (show toggles relink). */
+  function parkEntry(entry) {
+    entry.model.modelMatrix = Cesium.Matrix4.IDENTITY;
+  }
+
+  /**
+   * Builds one parked model's draw commands and WebGL program up front so the
+   * first real assignment cannot stall a pan. The model sits 500 m ahead of
+   * the camera at 1/10000 scale with minimumPixelSize temporarily zero, so it
+   * can never be seen, and is held there for two rendered frames.
+   */
+  function warmNextModel() {
+    const viewer = state.viewer;
+    if (!viewer) return;
+    let entry = state.warming;
+    if (!entry) {
+      while (state.warmQueue.length) {
+        const candidate = state.warmQueue.shift();
+        if (!candidate.warmed && !candidate.hex) { entry = candidate; break; }
+      }
+      if (!entry) return;
+      if (!entry.model.ready) { state.warmQueue.push(entry); return; }
+      state.warming = entry;
+      state.warmFrames = 0;
+      entry.savedMinPixels = entry.model.minimumPixelSize;
+      entry.model.minimumPixelSize = 0;
+      const camera = viewer.camera;
+      Cesium.Cartesian3.multiplyByScalar(camera.directionWC, 500, warmPosition);
+      Cesium.Cartesian3.add(camera.positionWC, warmPosition, warmPosition);
+      Cesium.Matrix4.fromTranslation(warmPosition, warmMatrix);
+      Cesium.Matrix4.multiplyByScale(warmMatrix, warmScale, entry.model.modelMatrix);
+      return;
+    }
+    state.warmFrames++;
+    if (state.warmFrames < 2) return;
+    entry.model.minimumPixelSize = entry.savedMinPixels;
+    parkEntry(entry);
+    entry.warmed = true;
+    state.warming = null;
   }
 
   function releaseEntry(entry) {
@@ -2051,11 +2232,11 @@
       rec.bb.show = rec.visible && rec.hex !== state.cockpitHex;
     }
     entry.hex = null;
-    entry.model.show = false;
+    parkEntry(entry);
   }
 
   function releaseModel(hex) {
-    for (const pool of [state.pool, state.heliPool]) {
+    for (const pool of allPools()) {
       for (const entry of pool) if (entry.hex === hex) releaseEntry(entry);
     }
   }
@@ -2073,7 +2254,7 @@
     }
     if (state.selectedHex) updateDropLine();
 
-    for (const pool of [state.pool, state.heliPool]) {
+    for (const pool of allPools()) {
       for (const entry of pool) {
         if (!entry.hex) continue;
         const rec = state.byHex.get(entry.hex);
@@ -2295,6 +2476,7 @@
     const prevHex = state.cockpitHex;
     state.cockpitHex = null;
     if (state.ui.cockpitHud) state.ui.cockpitHud.style.display = 'none';
+    document.body.classList.remove('cockpit-active');
     if (state.dropLine) state.dropLine.show = true;
     if (prevHex) {
       const rec = state.byHex.get(prevHex);
@@ -2339,6 +2521,7 @@
         dropTags(rec);
         if (state.dropLine) state.dropLine.show = false;
         if (state.ui.cockpitHud) state.ui.cockpitHud.style.display = 'block';
+        document.body.classList.add('cockpit-active');
         updateCockpitHud(rec);
       }
     }
@@ -2580,10 +2763,10 @@
   function clearAll() {
     clearSelection();
     clearContrails();
-    for (const pool of [state.pool, state.heliPool]) {
+    for (const pool of allPools()) {
       for (const entry of pool) {
         entry.hex = null;
-        entry.model.show = false;
+        parkEntry(entry);
       }
     }
     if (state.billboards) state.billboards.removeAll();
@@ -2637,17 +2820,28 @@
     initModelPool();
 
     viewer.scene.preRender.addEventListener(() => {
-      if (!state.enabled || state.byHex.size === 0) return;
-      const now = performance.now();
-      updateSmooth(now);
-      // Ranking every aircraft, rewriting tags and refreshing the card is
-      // expensive, and preRender fires at display rate. Doing all of it every
-      // frame was what made the globe stutter; 5 Hz is invisible for a feed
-      // that only polls every 10 s. The positions above still get their
-      // updates every frame, so everything keeps moving smoothly.
-      if (now - state.lastStepMs < CFG.stepMs) return;
-      state.lastStepMs = now;
-      stepPositions(now);
+      try {
+        warmNextModel();
+        if (state.enabled && state.byHex.size > 0) {
+          const now = performance.now();
+          updateSmooth(now);
+          // Ranking every aircraft, rewriting tags and refreshing the card is
+          // expensive, and preRender fires at display rate. 5 Hz is invisible
+          // for a feed that only polls every 10 s; positions still update
+          // every frame above.
+          if (now - state.lastStepMs >= CFG.stepMs) {
+            state.lastStepMs = now;
+            stepPositions(now);
+          }
+        }
+      } catch (error) {
+        // A thrown preRender frame stops Cesium's render loop for good, so
+        // report it once and keep the globe rendering.
+        if (!state.stepError) {
+          state.stepError = String((error && error.message) || error);
+          log('step failed: ' + state.stepError);
+        }
+      }
     });
 
     // Re-query after the camera settles somewhere new.
@@ -2665,8 +2859,23 @@
       else if (picked.id && typeof picked.id.id === 'string') id = picked.id.id;
       else if (picked.primitive && typeof picked.primitive.id === 'string') id = picked.primitive.id;
       else if (picked.primitive && picked.primitive.id && typeof picked.primitive.id.id === 'string') id = picked.primitive.id.id;
-
-      if (id && id.startsWith('flight:')) select(id.slice(7));
+      if (id && id.startsWith('flight:')) {
+        select(id.slice(7));
+        return;
+      }
+      // Pooled 3D aircraft carry no pick id of their own (rewriting one makes
+      // Cesium rebuild the model), so map the primitive back to its slot.
+      if (picked.primitive instanceof Cesium.Model) {
+        for (const pool of allPools()) {
+          const entry = pool.find(
+            (candidate) => candidate.model === picked.primitive && candidate.hex,
+          );
+          if (entry) {
+            select(entry.hex);
+            return;
+          }
+        }
+      }
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
     state.pollTimer = setInterval(() => request(false), CFG.pollMs);
@@ -2731,6 +2940,62 @@
     rows: document.querySelectorAll('#serviceWatchList .sw-row').length,
     emergencyLoaded: [...state.byHex.values()].filter((rec) => rec.emergency).length,
   });
+  /** Read-only local flight search used by the command panel. */
+  window.GEVLite.searchFlights = (q, limit = 4) => {
+    const needle = String(q || '').trim().toLowerCase();
+    if (needle.length < 2) return [];
+    const fields = (rec) =>
+      [rec.callsign, rec.reg, rec.type, rec.hex, rec.emergencyReason].map((value) =>
+        String(value || '').toLowerCase(),
+      );
+    const matches = [];
+    for (const rec of state.byHex.values()) {
+      const values = fields(rec);
+      let rank = -1;
+      for (let i = 0; i < values.length; i++) {
+        const index = values[i].indexOf(needle);
+        if (index < 0) continue;
+        const score = index === 0 ? i : i + 9;
+        if (rank < 0 || score < rank) rank = score;
+      }
+      if (rank < 0) continue;
+      matches.push({ rec, rank });
+    }
+    matches.sort((a, b) => a.rank - b.rank);
+    const max = Math.max(1, Number(limit) || 4);
+    return matches.slice(0, max).map(({ rec }) => ({
+      hex: rec.hex,
+      callsign: rec.callsign || '',
+      reg: rec.reg || '',
+      type: rec.type || '',
+      lat: rec.now ? rec.now.lat : rec.lat,
+      lon: rec.now ? rec.now.lon : rec.lon,
+      altM: rec.now ? rec.now.alt : rec.altM,
+      emergency: rec.emergencyReason || '',
+    }));
+  };
+  /** Opens a flight card and frames it from above. */
+  window.GEVLite.focusFlight = (hex) => {
+    const rec = state.byHex.get(String(hex || '').trim().toLowerCase());
+    if (!rec) return false;
+    if (!state.enabled) setEnabled(true);
+    select(rec.hex, true);
+    const viewer = state.viewer;
+    if (!viewer) return true;
+    const pos = rec.now || { lat: rec.lat, lon: rec.lon, alt: rec.altM };
+    if (!Number.isFinite(pos.lat) || !Number.isFinite(pos.lon)) return true;
+    const api = window.GEVLite;
+    if (api && typeof api.stopChase === 'function') api.stopChase();
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(
+        pos.lon,
+        pos.lat,
+        Math.max((Number(pos.alt) || 0) + 12_000, 18_000),
+      ),
+      duration: 1.4,
+    });
+    return true;
+  };
   // Programmatic selection hook for tests and future deep links.
   window.GEVLite.selectNearestFlight = () => {
     if (!state.enabled || !state.viewer) return null;
@@ -2759,8 +3024,9 @@
     emergency: [...state.byHex.values()].filter((rec) => rec.emergency).length,
     selected: state.selectedHex,
     note: state.statusNote,
-    models: state.pool.length,
-    modelsInUse: state.pool.filter((e) => e.hex).length,
+    models: allPools().reduce((n, pool) => n + pool.length, 0),
+    modelsWarmed: allPools().reduce((n, pool) => n + pool.filter((e) => e.warmed).length, 0),
+    modelsInUse: allPools().reduce((n, pool) => n + pool.filter((e) => e.hex).length, 0),
     heliModels: state.heliPool.length,
     heliModelsInUse: state.heliPool.filter((e) => e.hex).length,
     tagged: [...state.byHex.values()].filter((r) => r.label).length,
