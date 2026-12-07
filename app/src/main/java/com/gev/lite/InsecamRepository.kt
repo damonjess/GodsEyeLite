@@ -29,14 +29,24 @@ class InsecamRepository(private val cacheDir: File) {
 
     companion object {
         private const val TAG = "InsecamRepository"
-        // New filename so the previous 72-camera cache is bypassed immediately.
-        private const val CACHE_FILE = "insecam_catalog_v2.json"
-        private const val CACHE_TTL_MS = 24 * 60 * 60 * 1000L
+        // v3: entries hold raw GeoIP coordinates and the file records when the
+        // last delta poll and the last full sweep ran. A v2 file (baked-in
+        // spiral jitter, no timestamps) must not be read as if it were v3.
+        private const val CACHE_FILE = "insecam_catalog_v3.json"
         private const val TIMEOUT_MS = 8_000
-        private const val MAX_CAMERAS = 1500
-        private const val MAX_PAGES_PER_COUNTRY = 40
+        /** The directory lists ~2.2k cameras today; leave headroom above that. */
+        private const val MAX_CAMERAS = 2600
+        /** 6 cameras per listing page, so Japan (~94 pages) and the US (~90) need this. */
+        private const val MAX_PAGES_PER_COUNTRY = 120
         private const val WAVE_LIST_PAGES = 12 // ~72 new cameras per wave
+        private const val WAVE_DELAY_MS = 150L
         private const val WORKER_THREADS = 6
+        /** New cameras land at the top of /en/bynew/; three pages cover a day of adds. */
+        private const val DELTA_PAGES = 3
+        /** Skip the cheap poll when the app is restarted a few times in a row. */
+        private const val DELTA_MIN_INTERVAL_MS = 15 * 60 * 1000L
+        /** A full sweep is only needed to prune and to catch deep additions. */
+        private const val FULL_SWEEP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000L
         private const val UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/126 Mobile Safari/537.36"
@@ -83,30 +93,70 @@ class InsecamRepository(private val cacheDir: File) {
         )
     }
 
-    private data class CountrySlot(val code: String, val maxPages: Int)
-    private data class CachedCatalog(val complete: Boolean, val entries: List<InsecamEntry>)
+    private data class CountrySlot(val code: String, val maxPages: Int, val count: Int = 0)
+    private data class CachedCatalog(
+        val complete: Boolean,
+        val entries: List<InsecamEntry>,
+        val sweptAtMs: Long,
+        val deltaAtMs: Long,
+    )
 
     /**
-     * Loads up to [maxCameras] worldwide Insecam entries.
-     * Calls [onUpdate] after each wave (~70 cameras) so pins stream onto the globe live.
+     * Loads worldwide Insecam entries in three stages:
+     *
+     *  1. the cached catalog, pushed immediately so pins return at once;
+     *  2. a delta poll of `/en/bynew/`, which is where added cameras appear
+     *     first, so new ones show up on this launch instead of after a sweep;
+     *  3. the full country-by-country sweep — only when the cache is missing,
+     *     incomplete, a week old, or [forceRefresh] is set.
+     *
+     * Calls [onUpdate] after each stage so pins stream onto the globe live.
      */
     fun load(
         maxCameras: Int = MAX_CAMERAS,
         forceRefresh: Boolean = false,
         onUpdate: (List<InsecamEntry>) -> Unit = {},
     ): List<InsecamEntry> {
-        if (!forceRefresh) {
-            readCache()?.let { cached ->
-                if (cached.entries.isNotEmpty()) {
-                    Log.i(TAG, "loaded ${cached.entries.size} cached cameras (complete=${cached.complete})")
-                    onUpdate(cached.entries)
-                    if (cached.complete) return cached.entries
-                }
+        val now = System.currentTimeMillis()
+        val cached = readCache()
+        var known = cached?.entries?.toList().orEmpty()
+        if (known.isNotEmpty()) {
+            Log.i(TAG, "loaded ${known.size} cached cameras (complete=${cached?.complete})")
+            onUpdate(applySpiralJitter(known))
+        }
+
+        val rateLimitHits = AtomicInteger(0)
+
+        // 1) Delta pass: a few newest-listing pages, details only for unseen ids.
+        val deltaDue = forceRefresh || cached == null ||
+            now - cached.deltaAtMs > DELTA_MIN_INTERVAL_MS
+        if (deltaDue) {
+            val knownIds = known.map { it.id }.toHashSet()
+            val delta = deltaPass(knownIds, rateLimitHits)
+            if (delta.isNotEmpty()) {
+                known = merge(known, delta)
+                Log.i(TAG, "delta added ${delta.size} cameras (${known.size} known)")
+                onUpdate(applySpiralJitter(known))
             }
+            // Record the poll even when it found nothing, so restarts stop asking.
+            if (cached != null) writeCache(known, cached.complete, cached.sweptAtMs, now)
+        }
+
+        // 2) Full sweep, only when the catalog cannot be trusted yet.
+        val sweepDue = forceRefresh || cached == null || known.isEmpty() ||
+            !cached.complete || now - cached.sweptAtMs > FULL_SWEEP_INTERVAL_MS
+        if (!sweepDue) {
+            Log.i(TAG, "catalog up to date: ${known.size} cameras, sweep not due")
+            return applySpiralJitter(known)
         }
 
         val countries = fetchCountries()
-        Log.i(TAG, "crawling ${countries.size} countries (target=$maxCameras)")
+        val advertisedTotal = countries.sumOf { it.count }
+        Log.i(
+            TAG,
+            "crawling ${countries.size} countries (target=$maxCameras, " +
+                "known=${known.size}, directory=$advertisedTotal)",
+        )
 
         // Build round-robin page queue: page 1 of every country, then page 2, etc.
         val pageQueue = ArrayList<Pair<String, Int>>()
@@ -121,12 +171,17 @@ class InsecamRepository(private val cacheDir: File) {
         val pool = Executors.newFixedThreadPool(WORKER_THREADS)
         val seenIds = HashSet<String>()
         val deadCountries = HashSet<String>()
+        /** What this sweep itself walked; the cap and the pruning rule use it. */
+        val discovered = LinkedHashMap<String, InsecamEntry>()
+        /** Everything known after this sweep: the cache seeded, then discovered. */
         val collected = LinkedHashMap<String, InsecamEntry>()
-        val rateLimitHits = AtomicInteger(0)
+        for (entry in known) collected[entry.id] = entry
 
+        var aborted = false
+        var walkedEverything = false
         try {
             var cursor = 0
-            while (cursor < pageQueue.size && collected.size < maxCameras && rateLimitHits.get() < 6) {
+            while (cursor < pageQueue.size && discovered.size < maxCameras && rateLimitHits.get() < 6) {
                 val wavePages = ArrayList<Pair<String, Int>>(WAVE_LIST_PAGES)
                 while (cursor < pageQueue.size && wavePages.size < WAVE_LIST_PAGES) {
                     val item = pageQueue[cursor++]
@@ -155,7 +210,7 @@ class InsecamRepository(private val cacheDir: File) {
                     val (cc, ids) = runCatching { future.get() }.getOrNull() ?: continue
                     var freshInCountry = 0
                     for (id in ids) {
-                        if (collected.size + newIds.size >= maxCameras) break
+                        if (discovered.size + newIds.size >= maxCameras) break
                         if (seenIds.add(id)) {
                             newIds.add(id to cc)
                             freshInCountry++
@@ -172,27 +227,84 @@ class InsecamRepository(private val cacheDir: File) {
                 var addedThisWave = 0
                 for (future in detailFutures) {
                     val entry = runCatching { future.get() }.getOrNull() ?: continue
-                    if (collected.putIfAbsent(entry.id, entry) == null) addedThisWave++
+                    if (discovered.putIfAbsent(entry.id, entry) == null) addedThisWave++
                 }
 
                 if (addedThisWave > 0) {
-                    val snapshot = applySpiralJitter(collected.values.toList())
+                    collected.putAll(discovered)
+                    val snapshot = collected.values.toList()
                     Log.i(TAG, "wave progress: ${snapshot.size} cameras parsed")
-                    writeCache(snapshot, complete = false)
-                    onUpdate(snapshot)
+                    writeCache(
+                        snapshot,
+                        complete = false,
+                        sweptAtMs = cached?.sweptAtMs ?: 0L,
+                        deltaAtMs = now,
+                    )
+                    onUpdate(applySpiralJitter(snapshot))
+                    runCatching { Thread.sleep(WAVE_DELAY_MS) }
                 }
             }
+            walkedEverything = cursor >= pageQueue.size
+            aborted = rateLimitHits.get() >= 6
         } finally {
             pool.shutdownNow()
         }
 
-        val finalList = applySpiralJitter(collected.values.toList())
+        val cappedByTarget = discovered.size >= maxCameras
+        // A country that fails to answer is skipped for the rest of the sweep, so
+        // "walked every page" alone must not authorise pruning: demand most of the
+        // directory's advertised cameras before treating the result as final.
+        val coverageOk = advertisedTotal == 0 || discovered.size >= advertisedTotal * 3 / 4
+        val complete =
+            !aborted && discovered.isNotEmpty() && coverageOk && (walkedEverything || cappedByTarget)
+        // A finished sweep is the source of truth, so cameras the directory no
+        // longer lists fall out here. An interrupted sweep is merged instead, so
+        // a block or timeout cannot wipe a catalog that is already good.
+        val finalMap = LinkedHashMap<String, InsecamEntry>()
+        if (complete) finalMap.putAll(discovered) else finalMap.putAll(collected)
+        val finalList = finalMap.values.toList()
         if (finalList.isNotEmpty()) {
-            writeCache(finalList, complete = true)
-            onUpdate(finalList)
+            writeCache(
+                finalList,
+                complete,
+                sweptAtMs = if (complete) now else cached?.sweptAtMs ?: 0L,
+                deltaAtMs = now,
+            )
+            onUpdate(applySpiralJitter(finalList))
         }
-        Log.i(TAG, "finished crawl: ${finalList.size} cameras total")
-        return finalList
+        Log.i(TAG, "finished crawl: ${finalList.size} cameras total (complete=$complete)")
+        return applySpiralJitter(finalList)
+    }
+
+    /**
+     * Polls the newest listing pages only. Insecam orders `/en/bynew/` and its
+     * country pages newest-first, so the top pages already contain every camera
+     * added since the last visit — the whole queue is not worth re-walking for
+     * a handful of additions.
+     */
+    private fun deltaPass(knownIds: Set<String>, rateLimitHits: AtomicInteger): List<InsecamEntry> {
+        val ids = LinkedHashSet<String>()
+        for (page in 1..DELTA_PAGES) {
+            val html = httpGet("http://www.insecam.org/en/bynew/?page=$page", rateLimitHits) ?: continue
+            VIEW_ID_RE.findAll(html).forEach { match -> ids.add(match.groupValues[1]) }
+        }
+        val unseen = ids.filter { "insecam:$it" !in knownIds }
+        if (unseen.isEmpty()) return emptyList()
+        val pool = Executors.newFixedThreadPool(WORKER_THREADS.coerceAtMost(unseen.size))
+        return try {
+            unseen.map { id -> pool.submit<InsecamEntry?> { fetchDetail(id, "", rateLimitHits) } }
+                .mapNotNull { future -> runCatching { future.get() }.getOrNull() }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** Union by id; a fresh parse of a known camera replaces the cached copy. */
+    private fun merge(existing: List<InsecamEntry>, fresh: List<InsecamEntry>): List<InsecamEntry> {
+        val byId = LinkedHashMap<String, InsecamEntry>(existing.size + fresh.size)
+        for (entry in existing) byId[entry.id] = entry
+        for (entry in fresh) byId[entry.id] = entry
+        return byId.values.toList()
     }
 
     private fun fetchCountries(): List<CountrySlot> {
@@ -211,7 +323,7 @@ class InsecamRepository(private val cacheDir: File) {
                     if (count > 0) list.add(code to count)
                 }
                 list.sortedByDescending { it.second }.map { (cc, count) ->
-                    CountrySlot(cc, ceil(count / 6.0).toInt().coerceIn(1, MAX_PAGES_PER_COUNTRY))
+                    CountrySlot(cc, ceil(count / 6.0).toInt().coerceIn(1, MAX_PAGES_PER_COUNTRY), count)
                 }
             }.getOrNull()
             if (!parsed.isNullOrEmpty()) return parsed
@@ -253,6 +365,12 @@ class InsecamRepository(private val cacheDir: File) {
         )
     }
 
+    /**
+     * Spreads cameras that share a coordinate bucket on a golden-angle spiral so
+     * a stack of city-level GeoIP pins does not collapse into one dot. Applied
+     * only on the way out to the globe: the cache keeps the raw coordinates, so
+     * repeated loads cannot keep drifting the same pin.
+     */
     private fun applySpiralJitter(entries: List<InsecamEntry>): List<InsecamEntry> {
         val buckets = HashMap<String, Int>()
         return entries.map { e ->
@@ -272,10 +390,10 @@ class InsecamRepository(private val cacheDir: File) {
         }
     }
 
+    /** Reads the catalog at any age; freshness is judged by [load], not here. */
     private fun readCache(): CachedCatalog? {
         val file = File(cacheDir, CACHE_FILE)
         if (!file.exists()) return null
-        if (System.currentTimeMillis() - file.lastModified() > CACHE_TTL_MS) return null
         return runCatching {
             val root = JSONObject(file.readText())
             val complete = root.optBoolean("complete", false)
@@ -291,11 +409,21 @@ class InsecamRepository(private val cacheDir: File) {
                     country = o.optString("country", ""),
                 )
             }
-            CachedCatalog(complete, entries)
+            CachedCatalog(
+                complete = complete,
+                entries = entries,
+                sweptAtMs = root.optLong("sweptAt", 0L),
+                deltaAtMs = root.optLong("deltaAt", 0L),
+            )
         }.getOrNull()
     }
 
-    private fun writeCache(entries: List<InsecamEntry>, complete: Boolean) {
+    private fun writeCache(
+        entries: List<InsecamEntry>,
+        complete: Boolean,
+        sweptAtMs: Long,
+        deltaAtMs: Long,
+    ) {
         runCatching {
             val arr = JSONArray()
             for (e in entries) {
@@ -311,6 +439,8 @@ class InsecamRepository(private val cacheDir: File) {
             }
             val payload = JSONObject()
                 .put("complete", complete)
+                .put("sweptAt", sweptAtMs)
+                .put("deltaAt", deltaAtMs)
                 .put("entries", arr)
             File(cacheDir, CACHE_FILE).writeText(payload.toString())
         }.onFailure { Log.w(TAG, "cache write failed: ${it.message}") }
