@@ -542,12 +542,19 @@ class MainActivity : Activity() {
      * useful than one that refused it. Count it the way the probe does, so a
      * repeat offender is deleted from the catalog, and take its pin off the globe
      * for this run.
+     *
+     * A placeholder frame is different: the camera answered and drew its own
+     * "no video" card, which it also does while rebooting or at night with no
+     * source. That hides the pin but never counts towards deletion.
      */
-    private fun noteUnplayable(id: String) {
+    private fun noteUnplayable(id: String, placeholder: Boolean = false) {
         if (io.isShutdown) return
         io.execute {
-            cameraHealth.applyResults(mapOf(id to false), System.currentTimeMillis())
-            if (cameraHealth.prunable.contains(id)) insecam.retain(setOf(id))
+            val result = if (placeholder) ProbeResult.BLANK else ProbeResult.DEAD
+            cameraHealth.applyResults(mapOf(id to result), System.currentTimeMillis())
+            if (result == ProbeResult.DEAD && cameraHealth.prunable.contains(id)) {
+                insecam.retain(setOf(id))
+            }
             evaluate("window.GEVLite && GEVLite.markCameraDead(${JSONArray().put(id)})")
         }
     }
@@ -1243,13 +1250,20 @@ class MainActivity : Activity() {
         if (camera.pack == "insecam" && !camera.videoUrl.isNullOrBlank()) {
             frameVideo.visibility = View.GONE
             frameImage.visibility = View.VISIBLE
+            // The previous camera's last frame would otherwise stay on screen
+            // until this one paints, and a stale "NO VIDEO" card under the new
+            // camera's name reads as if every camera were broken.
+            frameImage.setImageDrawable(null)
             cameraCredit.text = "${camera.credit}  ·  ${getString(R.string.frame_loading)}"
             mjpegPlayer = MjpegStreamPlayer(frameImage) { stateText ->
                 if (selected?.id == camera.id) {
                     cameraCredit.text = "${camera.credit}  ·  $stateText"
                 }
                 if (stateText.startsWith("NO VIDEO")) {
-                    noteUnplayable(camera.id)
+                    noteUnplayable(
+                        camera.id,
+                        placeholder = stateText.contains("placeholder"),
+                    )
                 } else if (stateText.startsWith("LIVE")) {
                     evaluate(
                         "window.GEVLite && GEVLite.clearCameraDead(${JSONObject.quote(camera.id)})",

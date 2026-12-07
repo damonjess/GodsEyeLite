@@ -32,6 +32,13 @@ class MjpegStreamPlayer(
          * frame…" over noise forever.
          */
         private const val FIRST_FRAME_TIMEOUT_MS = 12_000L
+        /**
+         * Consecutive synthetic "no video" cards that mean the camera has no
+         * picture to send. One card can be a camera that is still starting.
+         */
+        private const val CARD_FRAMES_BEFORE_REPORT = 2
+        /** Let a starting camera paint over its first card before judging it. */
+        private const val CARD_GRACE_MS = 1_000L
         private const val MIN_FRAME_INTERVAL_MS = 120L // ~8 fps cap
         private const val SNAPSHOT_REFRESH_MS = 4_000L
         private const val UA =
@@ -64,6 +71,13 @@ class MjpegStreamPlayer(
 
     private fun runLoop(streamUrl: String) {
         var gotAnyFrame = false
+        // Card counting survives reconnects: a snapshot camera that only ever
+        // sends its card reconnects every few seconds, so a per-connection
+        // counter would never see a second frame.
+        var cardFrames = 0
+        var firstCardAt = 0L
+        var judging = true
+        var announcedLive = false
         while (!stopped.get()) {
             var connection: HttpURLConnection? = null
             try {
@@ -120,11 +134,34 @@ class MjpegStreamPlayer(
                                 val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                                 if (bmp != null) {
                                     lastUiMs = now
-                                    if (!gotAnyFrame) {
-                                        gotAnyFrame = true
-                                        postStatus(if (isMultipart) "LIVE MJPEG" else "LIVE SNAPSHOT")
+                                    gotAnyFrame = true
+                                    // Only judge until the first real picture: a
+                                    // camera that starts painting is live even
+                                    // if a card follows it later.
+                                    val card = judging && FrameQuality.isPlaceholder(bmp)
+                                    if (card) {
+                                        if (cardFrames == 0) firstCardAt = now
+                                        cardFrames++
+                                        postFrame(bmp)
+                                        // A couple of seconds of cards means the
+                                        // encoder has no picture to send at all.
+                                        if (cardFrames >= CARD_FRAMES_BEFORE_REPORT &&
+                                            now - firstCardAt >= CARD_GRACE_MS
+                                        ) {
+                                            postStatus("NO VIDEO (placeholder frame)")
+                                            return
+                                        }
+                                    } else {
+                                        judging = false
+                                        cardFrames = 0
+                                        if (!announcedLive) {
+                                            announcedLive = true
+                                            postStatus(
+                                                if (isMultipart) "LIVE MJPEG" else "LIVE SNAPSHOT",
+                                            )
+                                        }
+                                        postFrame(bmp)
                                     }
-                                    postFrame(bmp)
                                 }
                             }
                             frameOut.reset()

@@ -27,14 +27,21 @@ class CameraHealthTest {
     private fun verdictsFile(dir: File, vararg rows: JSONObject) {
         val arr = JSONArray()
         rows.forEach { arr.put(it) }
-        File(dir, "camera_health_v1.json").writeText(JSONObject().put("verdicts", arr).toString())
+        File(dir, "camera_health_v2.json").writeText(JSONObject().put("verdicts", arr).toString())
     }
 
-    private fun row(id: String, ok: Boolean, at: Long = now, fails: Int = 0) = JSONObject()
+    private fun row(
+        id: String,
+        ok: Boolean,
+        at: Long = now,
+        fails: Int = 0,
+        blank: Boolean = false,
+    ) = JSONObject()
         .put("id", id)
         .put("ok", ok)
         .put("at", at)
         .put("fails", fails)
+        .put("blank", blank)
 
     // ── verdict lookups ──────────────────────────────────────────────────────
 
@@ -55,11 +62,15 @@ class CameraHealthTest {
     }
 
     @Test
-    fun aFailureOlderThanTheTtlIsForgotten() {
+    fun aFailureOlderThanTheTtlStaysHiddenButIsNotPrunable() {
         val dir = tmp.newFolder()
         verdictsFile(dir, row("insecam:1", ok = false, at = now - 13 * hours, fails = 5))
 
-        assertFalse("a camera gets another chance after 12 h", CameraHealth(dir).isKnownDead("insecam:1"))
+        val health = CameraHealth(dir)
+        // Re-probing the catalog takes minutes; showing every dead pin until it
+        // finishes is the bug this rule exists for.
+        assertTrue("an old failure still hides the pin", health.isKnownDead("insecam:1"))
+        assertTrue("but deletion needs a fresh verdict", health.prunable.isEmpty())
     }
 
     @Test
@@ -84,6 +95,17 @@ class CameraHealthTest {
         assertEquals(setOf("insecam:1"), CameraHealth(dir).unreachable)
     }
 
+    @Test
+    fun aStoredCardIsHiddenButKept() {
+        val dir = tmp.newFolder()
+        verdictsFile(dir, row("insecam:1", ok = true, fails = 4, blank = true))
+
+        val health = CameraHealth(dir)
+        assertTrue("a card is not a camera to open", health.isKnownDead("insecam:1"))
+        assertEquals(setOf("insecam:1"), health.unreachable)
+        assertTrue("but it is never deleted for it", health.prunable.isEmpty())
+    }
+
     // ── the rules that protect the catalog ───────────────────────────────────
 
     @Test
@@ -92,7 +114,7 @@ class CameraHealthTest {
 
         // Nothing answers: the classic offline launch. Recording that as 40 dead
         // cameras would let the prune empty the whole layer.
-        health.applyResults((1..40).associate { "insecam:$it" to false }, now)
+        health.applyResults((1..40).associate { "insecam:$it" to ProbeResult.DEAD }, now)
 
         assertTrue("nothing hidden", health.unreachable.isEmpty())
         assertTrue("nothing prunable", health.prunable.isEmpty())
@@ -104,9 +126,12 @@ class CameraHealthTest {
         verdictsFile(dir, row("insecam:1", ok = true))
         val health = CameraHealth(dir)
 
-        health.applyResults((1..40).associate { "insecam:$it" to false }, now)
+        health.applyResults((1..40).associate { "insecam:$it" to ProbeResult.DEAD }, now)
 
-        assertFalse("a good camera is not condemned by an offline launch", health.isKnownDead("insecam:1"))
+        assertFalse(
+            "a good camera is not condemned by an offline launch",
+            health.isKnownDead("insecam:1"),
+        )
     }
 
     @Test
@@ -114,7 +139,11 @@ class CameraHealthTest {
         val health = CameraHealth(tmp.newFolder())
 
         health.applyResults(
-            mapOf("insecam:1" to true, "insecam:2" to true, "insecam:3" to false),
+            mapOf(
+                "insecam:1" to ProbeResult.LIVE,
+                "insecam:2" to ProbeResult.LIVE,
+                "insecam:3" to ProbeResult.DEAD,
+            ),
             now,
         )
 
@@ -125,7 +154,11 @@ class CameraHealthTest {
     @Test
     fun aSecondFailureMakesItPrunable() {
         val health = CameraHealth(tmp.newFolder())
-        val results = mapOf("insecam:1" to true, "insecam:2" to true, "insecam:3" to false)
+        val results = mapOf(
+            "insecam:1" to ProbeResult.LIVE,
+            "insecam:2" to ProbeResult.LIVE,
+            "insecam:3" to ProbeResult.DEAD,
+        )
 
         health.applyResults(results, now)
         health.applyResults(results, now + 1000)
@@ -137,19 +170,81 @@ class CameraHealthTest {
     fun reachingItAgainClearsTheFailureCount() {
         val health = CameraHealth(tmp.newFolder())
 
-        health.applyResults(mapOf("insecam:1" to true, "insecam:2" to true, "insecam:3" to false), now)
-        health.applyResults(mapOf("insecam:1" to true, "insecam:2" to true, "insecam:3" to true), now + 1000)
-        health.applyResults(mapOf("insecam:1" to true, "insecam:2" to true, "insecam:3" to false), now + 2000)
+        health.applyResults(
+            mapOf(
+                "insecam:1" to ProbeResult.LIVE,
+                "insecam:2" to ProbeResult.LIVE,
+                "insecam:3" to ProbeResult.DEAD,
+            ),
+            now,
+        )
+        health.applyResults(
+            mapOf(
+                "insecam:1" to ProbeResult.LIVE,
+                "insecam:2" to ProbeResult.LIVE,
+                "insecam:3" to ProbeResult.LIVE,
+            ),
+            now + 1000,
+        )
+        health.applyResults(
+            mapOf(
+                "insecam:1" to ProbeResult.LIVE,
+                "insecam:2" to ProbeResult.LIVE,
+                "insecam:3" to ProbeResult.DEAD,
+            ),
+            now + 2000,
+        )
 
         assertTrue("a rebound does not count as a second strike", health.prunable.isEmpty())
+    }
+
+    // ── cards ────────────────────────────────────────────────────────────────
+
+    @Test
+    fun aCardIsHiddenStraightAwayButNeverPrunable() {
+        val health = CameraHealth(tmp.newFolder())
+        val results = HashMap<String, ProbeResult>()
+        repeat(30) { results["insecam:ok$it"] = ProbeResult.LIVE }
+        results["insecam:card"] = ProbeResult.BLANK
+
+        health.applyResults(results, now)
+        health.applyResults(results, now + 1000)
+
+        assertEquals(setOf("insecam:card"), health.unreachable)
+        assertTrue("a card is not a dead host", health.prunable.isEmpty())
+    }
+
+    @Test
+    fun aCardClearsAnEarlierFailure() {
+        val health = CameraHealth(tmp.newFolder())
+
+        health.applyResults(mapOf("insecam:1" to ProbeResult.DEAD), now)
+        health.applyResults(mapOf("insecam:1" to ProbeResult.BLANK), now + 1000)
+        health.applyResults(mapOf("insecam:1" to ProbeResult.DEAD), now + 2000)
+
+        assertTrue(
+            "the camera answered in between, so the strikes do not run together",
+            health.prunable.isEmpty(),
+        )
+    }
+
+    @Test
+    fun aSweepWhereEveryCameraPaintsACardIsTreatedAsBlocked() {
+        val health = CameraHealth(tmp.newFolder())
+
+        // Thousands of encoders do not lose their source at once: that is a
+        // broken route or a captive portal drawing the card, not the catalog.
+        health.applyResults((1..40).associate { "insecam:$it" to ProbeResult.BLANK }, now)
+
+        assertTrue(health.unreachable.isEmpty())
     }
 
     @Test
     fun aHealthySweepStillReturnsWhatItFound() {
         val health = CameraHealth(tmp.newFolder())
-        val results = HashMap<String, Boolean>()
-        repeat(30) { results["insecam:ok$it"] = true }
-        results["insecam:dead"] = false
+        val results = HashMap<String, ProbeResult>()
+        repeat(30) { results["insecam:ok$it"] = ProbeResult.LIVE }
+        results["insecam:dead"] = ProbeResult.DEAD
 
         health.applyResults(results, now)
         health.applyResults(results, now + 1000)
@@ -161,10 +256,14 @@ class CameraHealthTest {
     fun aSweepBelowTheSampleSizeIsStillTrusted() {
         val health = CameraHealth(tmp.newFolder())
 
-        health.applyResults(mapOf("insecam:1" to false), now)
-        health.applyResults(mapOf("insecam:1" to false), now + 1000)
+        health.applyResults(mapOf("insecam:1" to ProbeResult.DEAD), now)
+        health.applyResults(mapOf("insecam:1" to ProbeResult.DEAD), now + 1000)
 
-        assertEquals("a one-camera catalog still gets cleaned up", setOf("insecam:1"), health.prunable)
+        assertEquals(
+            "a one-camera catalog still gets cleaned up",
+            setOf("insecam:1"),
+            health.prunable,
+        )
     }
 
     @Test
