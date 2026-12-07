@@ -39,14 +39,25 @@ class InsecamRepository(private val cacheDir: File) {
         /** 6 cameras per listing page, so Japan (~94 pages) and the US (~90) need this. */
         private const val MAX_PAGES_PER_COUNTRY = 120
         private const val WAVE_LIST_PAGES = 12 // ~72 new cameras per wave
-        private const val WAVE_DELAY_MS = 150L
-        private const val WORKER_THREADS = 6
+        private const val WAVE_DELAY_MS = 300L
+        /** Fewer sockets in flight: the directory throttles hard on bursts. */
+        private const val WORKER_THREADS = 4
+        /** How many times a refused listing page is re-queued within one sweep. */
+        private const val MAX_PAGE_RETRY_ROUNDS = 6
+        /** Pause after a wave where most pages were refused or timed out. */
+        private const val BLOCK_BACKOFF_MS = 4_000L
         /** New cameras land at the top of /en/bynew/; three pages cover a day of adds. */
         private const val DELTA_PAGES = 3
         /** Skip the cheap poll when the app is restarted a few times in a row. */
         private const val DELTA_MIN_INTERVAL_MS = 15 * 60 * 1000L
         /** A full sweep is only needed to prune and to catch deep additions. */
         private const val FULL_SWEEP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000L
+        /**
+         * Below this a sweep is never treated as final and a "complete" cache is
+         * distrusted: the directory really holds thousands of cameras, so a
+         * handful means the crawl was blocked, not that the list shrank.
+         */
+        private const val MIN_CATALOG_FOR_PRUNE = 100
         private const val UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/126 Mobile Safari/537.36"
@@ -92,6 +103,14 @@ class InsecamRepository(private val cacheDir: File) {
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
     }
+
+    /** One listing page's outcome; [answered] separates "empty" from "blocked". */
+    private data class ListPage(
+        val country: String,
+        val page: Int,
+        val ids: List<String>,
+        val answered: Boolean,
+    )
 
     private data class CountrySlot(val code: String, val maxPages: Int, val count: Int = 0)
     private data class CachedCatalog(
@@ -142,9 +161,16 @@ class InsecamRepository(private val cacheDir: File) {
             if (cached != null) writeCache(known, cached.complete, cached.sweptAtMs, now)
         }
 
-        // 2) Full sweep, only when the catalog cannot be trusted yet.
+        // 2) Full sweep, only when the catalog cannot be trusted yet. A cache
+        // left tiny by the old pruning bug reads as "complete" and would
+        // otherwise sit there for a week, so distrust it and sweep again. The
+        // delta interval keeps that from turning into a sweep on every launch.
+        val cachedTooSmall = cached != null && cached.complete &&
+            cached.entries.size < MIN_CATALOG_FOR_PRUNE
         val sweepDue = forceRefresh || cached == null || known.isEmpty() ||
-            !cached.complete || now - cached.sweptAtMs > FULL_SWEEP_INTERVAL_MS
+            !cached.complete ||
+            (cachedTooSmall && now - cached.deltaAtMs > DELTA_MIN_INTERVAL_MS) ||
+            now - cached.sweptAtMs > FULL_SWEEP_INTERVAL_MS
         if (!sweepDue) {
             Log.i(TAG, "catalog up to date: ${known.size} cameras, sweep not due")
             return applySpiralJitter(known)
@@ -179,6 +205,7 @@ class InsecamRepository(private val cacheDir: File) {
 
         var aborted = false
         var walkedEverything = false
+        var retryRounds = 0
         try {
             var cursor = 0
             while (cursor < pageQueue.size && discovered.size < maxCameras && rateLimitHits.get() < 6) {
@@ -191,7 +218,7 @@ class InsecamRepository(private val cacheDir: File) {
 
                 // 1) Fetch listing pages for this wave in parallel.
                 val listFutures = wavePages.map { (cc, page) ->
-                    pool.submit<Pair<String, List<String>>> {
+                    pool.submit<ListPage> {
                         val html = httpGet(
                             "http://www.insecam.org/en/bycountry/$cc/?page=$page",
                             rateLimitHits,
@@ -201,22 +228,42 @@ class InsecamRepository(private val cacheDir: File) {
                         } else {
                             emptyList()
                         }
-                        cc to found
+                        ListPage(cc, page, found, html != null)
                     }
                 }
 
                 val newIds = ArrayList<Pair<String, String>>()
+                var failedPages = 0
                 for (future in listFutures) {
-                    val (cc, ids) = runCatching { future.get() }.getOrNull() ?: continue
+                    val pageResult = runCatching { future.get() }.getOrNull() ?: continue
+                    val cc = pageResult.country
                     var freshInCountry = 0
-                    for (id in ids) {
+                    for (id in pageResult.ids) {
                         if (discovered.size + newIds.size >= maxCameras) break
                         if (seenIds.add(id)) {
                             newIds.add(id to cc)
                             freshInCountry++
                         }
                     }
-                    if (freshInCountry == 0) deadCountries.add(cc)
+                    // Only an ANSWERED page can prove a country has nothing left.
+                    // A refused or timed-out page used to count as "empty", kill
+                    // the country for the whole sweep, and end the crawl early —
+                    // which is why a blocked run stalled around a few hundred
+                    // cameras instead of the directory's few thousand.
+                    if (!pageResult.answered) {
+                        failedPages++
+                        if (retryRounds < MAX_PAGE_RETRY_ROUNDS) {
+                            pageQueue.add(pageResult.country to pageResult.page)
+                        }
+                    } else if (freshInCountry == 0) {
+                        deadCountries.add(cc)
+                    }
+                }
+                if (failedPages > 0 && retryRounds < MAX_PAGE_RETRY_ROUNDS) retryRounds++
+                // Back off after a blocked wave instead of hammering the site; a
+                // short pause is what lets the remaining pages through.
+                if (failedPages * 2 >= wavePages.size) {
+                    runCatching { Thread.sleep(BLOCK_BACKOFF_MS) }
                 }
                 if (newIds.isEmpty()) continue
 
@@ -254,9 +301,20 @@ class InsecamRepository(private val cacheDir: File) {
         // A country that fails to answer is skipped for the rest of the sweep, so
         // "walked every page" alone must not authorise pruning: demand most of the
         // directory's advertised cameras before treating the result as final.
-        val coverageOk = advertisedTotal == 0 || discovered.size >= advertisedTotal * 3 / 4
-        val complete =
-            !aborted && discovered.isNotEmpty() && coverageOk && (walkedEverything || cappedByTarget)
+        //
+        // Coverage must never be satisfied vacuously. A site that is down or
+        // blocking answers the directory request with nothing, marks every
+        // country dead in the first wave, and then looks like a sweep that
+        // "walked to the end"; the old `advertisedTotal == 0` escape let exactly
+        // that state prune a 2,200-camera catalog down to the one camera it
+        // managed to fetch. Judge against the advertised total AND against the
+        // catalog already on disk, and never call a tiny sweep final.
+        val coverageOk = advertisedTotal > 0 && discovered.size >= advertisedTotal * 3 / 4
+        val notAWipe = known.size < MIN_CATALOG_FOR_PRUNE || discovered.size >= known.size / 2
+        val complete = !aborted &&
+            discovered.size >= MIN_CATALOG_FOR_PRUNE &&
+            coverageOk && notAWipe &&
+            (walkedEverything || cappedByTarget)
         // A finished sweep is the source of truth, so cameras the directory no
         // longer lists fall out here. An interrupted sweep is merged instead, so
         // a block or timeout cannot wipe a catalog that is already good.
