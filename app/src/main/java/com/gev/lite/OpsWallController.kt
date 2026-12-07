@@ -222,6 +222,14 @@ internal class OpsWallController(
             return
         }
 
+        if (camera.pack == "webcamtaxi") {
+            // Its live feed is a YouTube embed, which the wall has no player
+            // for: four WebViews is not something a phone should decode at
+            // once. The tile shows the directory's picture and says STILL.
+            loadStill(tile, camera, generation, auto = false)
+            return
+        }
+
         val clip = camera.videoUrl
         if (!clip.isNullOrBlank()) {
             if (camera.imageUrl.isNotBlank()) loadStill(tile, camera, generation, auto = false)

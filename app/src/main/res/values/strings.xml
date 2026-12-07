@@ -22,6 +22,7 @@
     <string name="wall_favs">FAVS</string>
     <string name="wall_random">RANDOM 4</string>
     <string name="wall_near">NEAR</string>
+    <string name="webcamtaxi_still">still picture</string>
     <string name="wall_live">LIVE</string>
     <string name="wall_still">STILL</string>
     <string name="wall_loading">LOADING</string>

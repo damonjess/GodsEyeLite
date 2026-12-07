@@ -73,6 +73,7 @@
     usgs: '#ff7a45',
     skyline: '#63e6be',
     insecam: '#ff2e93',
+    webcamtaxi: '#c78bff',
   };
   const FALLBACK_COLOR = '#c8c8d8';
 

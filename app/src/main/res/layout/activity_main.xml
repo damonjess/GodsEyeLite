@@ -165,6 +165,19 @@
                     android:layout_gravity="center"
                     android:visibility="gone" />
 
+                <!-- Webcamtaxi cameras embed a YouTube live player. ExoPlayer
+                     cannot play that embed and the stream's HLS segments are
+                     refused without the player's own token, so the directory's
+                     cameras are played by a WebView instead: the same engine
+                     the globe already runs, and the only keyless way to show
+                     them. -->
+                <WebView
+                    android:id="@+id/frameWeb"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="#FF000000"
+                    android:visibility="gone" />
+
                 <!-- Fullscreen-only controls. Tapping the video toggles this
                      scrim, leaving the feed completely unobstructed. -->
                 <LinearLayout

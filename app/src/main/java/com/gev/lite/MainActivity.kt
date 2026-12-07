@@ -74,6 +74,13 @@ class MainActivity : Activity() {
         const val STILL_REFRESH_MS = 10_000L
 
         /**
+         * Placeholder video URL for a Webcamtaxi camera whose stream is only
+         * resolved when the pin is opened. It marks the camera as live for the
+         * drawer and the globe without pretending to be playable.
+         */
+        const val WEBCAMTAXI_LAZY = "webcamtaxi:lazy"
+
+        /**
          * How many times one sweep may re-run to cover cameras that arrived
          * while it was probing. Each pass only probes ids without a verdict, so
          * the second pass is cheap and a third is almost always empty.
@@ -116,6 +123,8 @@ class MainActivity : Activity() {
     private lateinit var frameMedia: FrameLayout
     private lateinit var frameImage: ImageView
     private lateinit var frameVideo: AspectRatioTextureView
+    /** Plays the YouTube embed a Webcamtaxi camera ships with. */
+    private lateinit var frameWeb: WebView
     private lateinit var cameraTitle: TextView
     private lateinit var cameraCredit: TextView
     private lateinit var cameraActions: LinearLayout
@@ -181,6 +190,10 @@ class MainActivity : Activity() {
     private var clipPlayer: ExoPlayer? = null
     private val insecam by lazy { InsecamRepository(this) }
     private val opentopia by lazy { OpentopiaRepository(this) }
+    private val webcamtaxi by lazy { WebcamtaxiRepository(this) }
+    /** Webcamtaxi records by globe id, so a tap can resolve its live stream. */
+    private val webcamtaxiById =
+        java.util.concurrent.ConcurrentHashMap<String, WebcamtaxiEntry>()
     private val sanctions by lazy { SanctionsRepository(this) }
     private val sanctionsLoading = java.util.concurrent.atomic.AtomicBoolean(false)
     private val cameraHealth by lazy { CameraHealth(this) }
@@ -227,6 +240,38 @@ class MainActivity : Activity() {
         applyNormalMediaSize()
         frameImage = findViewById(R.id.frameImage)
         frameVideo = findViewById(R.id.frameVideo)
+        frameWeb = findViewById(R.id.frameWeb)
+        with(frameWeb.settings) {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            // Same identity as the globe's WebView: YouTube serves its player
+            // only to a browser it recognises.
+            userAgentString = WebSettings.getDefaultUserAgent(this@MainActivity)
+            loadWithOverviewMode = true
+            useWideViewPort = true
+        }
+        frameWeb.setBackgroundColor(android.graphics.Color.BLACK)
+        frameWeb.webChromeClient = android.webkit.WebChromeClient()
+        // The player page is served from the app's own origin, the same one the
+        // globe runs on: an embed loaded as the top-level document is rejected
+        // by YouTube, and inside this page it gets the referrer it wants.
+        val playerLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+        frameWeb.webViewClient = object : WebViewClientCompat() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val response = playerLoader.shouldInterceptRequest(request.url) ?: return null
+                val headers = HashMap(response.responseHeaders ?: emptyMap())
+                headers["Cache-Control"] = "no-store"
+                response.responseHeaders = headers
+                return response
+            }
+
+        }
         cameraTitle = findViewById(R.id.cameraTitle)
         cameraCredit = findViewById(R.id.cameraCredit)
         cameraActions = findViewById(R.id.cameraActions)
@@ -358,7 +403,9 @@ class MainActivity : Activity() {
                     // one rather than merely reusing the resolved URL.
                     openCamera(camera.id)
                 } else {
-                    showMedia(camera)
+                    // Through the same dispatch: a reload of a Webcamtaxi camera
+                    // has to restart its embed, not drop back to a still.
+                    showCameraMedia(camera)
                 }
             }
         }
@@ -434,6 +481,40 @@ class MainActivity : Activity() {
                 }
             if (loaded.isNotEmpty()) pushCameraList(loaded)
             pushOpentopiaHidden()
+        }
+        io.execute {
+            // Third camera source, and the only bundled one: Webcamtaxi's pages
+            // answer a plain GET with a Cloudflare challenge, so the catalog is
+            // built at release time. Its thumbnails and its streams are served
+            // without the challenge, which is all the pins need.
+            val entries = runCatching { webcamtaxi.load() }.getOrElse {
+                Log.w(TAG, "webcamtaxi failed: ${it.message}")
+                emptyList()
+            }
+            if (entries.isEmpty()) return@execute
+            val converted = entries.map { entry ->
+                val id = webcamtaxi.cameraId(entry)
+                webcamtaxiById[id] = entry
+                val live = webcamtaxi.isLive(entry)
+                CctvCamera(
+                    id = id,
+                    pack = "webcamtaxi",
+                    name = entry.name,
+                    lat = entry.lat,
+                    lon = entry.lon,
+                    imageUrl = entry.thumbUrl,
+                    credit = webcamtaxi.credit(entry),
+                    // Marks the pin as live for the drawer and the globe; the
+                    // playable URL is resolved when the camera is opened, the
+                    // way Skyline resolves its token.
+                    videoUrl = if (live) WEBCAMTAXI_LAZY else null,
+                    region = entry.region,
+                    category = "scenic",
+                    pageUrl = webcamtaxi.pageUrl(entry),
+                )
+            }
+            pushCameraList(converted)
+            Log.i(TAG, "webcamtaxi: ${converted.size} cameras")
         }
         io.execute {
             // Treasury's sanctions list, used to flag ships and aircraft that
@@ -755,7 +836,11 @@ class MainActivity : Activity() {
         // they are still live streams and must appear under the LIVE filter.
         .put(
             "videoUrl",
-            camera.videoUrl ?: if (camera.pageUrl != null) "skyline:lazy" else "",
+            // Only Skyline is lazy-live: its token comes from the detail page.
+            // A Webcamtaxi camera is marked live at load time and a still one
+            // must stay still, so the fallback is keyed to the pack.
+            camera.videoUrl
+                ?: if (camera.pack == "skyline" && camera.pageUrl != null) "skyline:lazy" else "",
         )
 
     /** Sends the full globe camera list; used after a page reload. */
@@ -984,6 +1069,17 @@ class MainActivity : Activity() {
                 .put("centerLon", -1.5)
                 .put("flyHeightM", 1_800_000.0),
         )
+        array.put(
+            JSONObject()
+                .put("key", "webcamtaxi")
+                .put("label", "Webcamtaxi")
+                .put("credit", "Webcamtaxi (public webcams)")
+                .put("region", "world")
+                .put("category", "scenic")
+                .put("centerLat", 20.0)
+                .put("centerLon", 10.0)
+                .put("flyHeightM", 1_800_000.0),
+        )
         for (pack in CctvRepository.PACKS) {
             array.put(
                 JSONObject()
@@ -1018,6 +1114,7 @@ class MainActivity : Activity() {
         if (fullscreen) setFullscreen(false)
         cameraPanel.visibility = View.GONE
         clearStillRefresh()
+        releaseWebPlayer()
         stopClip()
         mjpegPlayer?.stop()
         mjpegPlayer = null
@@ -1209,12 +1306,23 @@ class MainActivity : Activity() {
         fullscreenTitle.text = camera.name
         cameraCredit.text = camera.credit
         cameraPanel.visibility = View.VISIBLE
-        if (camera.pack == "skyline" && !camera.pageUrl.isNullOrBlank()) {
-            showSkyline(camera)
-        } else {
-            showMedia(camera)
-        }
+        showCameraMedia(camera)
         refreshFavoriteButton(camera)
+    }
+
+    /**
+     * Picks the player a camera needs. Kept in one place because a resume, a
+     * favourite and a tap all have to land on the same branch: Skyline resolves
+     * a token, Webcamtaxi plays an embed, everything else is a clip or a still.
+     */
+    private fun showCameraMedia(camera: CctvCamera) {
+        when {
+            camera.pack == "skyline" && !camera.pageUrl.isNullOrBlank() -> showSkyline(camera)
+            // Includes the cameras the directory publishes without a player:
+            // showWebcamtaxi falls back to the picture and says so.
+            camera.pack == "webcamtaxi" -> showWebcamtaxi(camera)
+            else -> showMedia(camera)
+        }
     }
 
     /**
@@ -1223,6 +1331,7 @@ class MainActivity : Activity() {
      * only after the token has been rewritten to the real live endpoint.
      */
     private fun showSkyline(camera: CctvCamera) {
+        releaseWebPlayer()
         stopClip()
         clearStillRefresh()
         frameVideo.setAspectRatio(0f)
@@ -1246,6 +1355,58 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    /**
+     * Opens a Webcamtaxi camera.
+     *
+     * The directory embeds a YouTube live stream, and ExoPlayer cannot play a
+     * YouTube embed — but it plays HLS, and a live video's watch page publishes
+     * its HLS manifest. Resolving it takes a round trip, so the thumbnail
+     * stands in as the poster while it happens; a camera that is not
+     * broadcasting right now says so instead of sitting on a loading line.
+     */
+    private fun showWebcamtaxi(camera: CctvCamera) {
+        val embed = webcamtaxiById[camera.id]?.let { webcamtaxi.embedUrl(it) }
+        if (embed == null) {
+            // A camera the directory publishes without a player (Twitch, or a
+            // page with no stream at all) is shown as its picture. Say so on the
+            // credit line, so a still is not read as a stream that never starts.
+            val still = camera.copy(
+                credit = "${camera.credit}  ·  ${getString(R.string.webcamtaxi_still)}"
+            )
+            selected = still
+            showMedia(still)
+            // showMedia leaves the credit line alone for a still, so the note
+            // about it has to be written here.
+            cameraCredit.text = still.credit
+            return
+        }
+        stopClip()
+        clearStillRefresh()
+        mjpegPlayer?.stop()
+        mjpegPlayer = null
+        frameVideo.setAspectRatio(0f)
+        frameVideo.visibility = View.GONE
+        frameImage.visibility = View.GONE
+        // The poster is only needed when the player has to boot; the embed
+        // paints its own frame within a second or two.
+        frameWeb.visibility = View.VISIBLE
+        cameraCredit.text = camera.credit
+        frameWeb.loadUrl(
+            "https://appassets.androidplatform.net/assets/player.html?src=" +
+                android.net.Uri.encode(embed)
+        )
+        Log.i(TAG, "webcamtaxi player: ${camera.id}")
+    }
+
+    /** Stops the embedded player; leaving it loaded would keep decoding. */
+    private fun releaseWebPlayer() {
+        if (!this::frameWeb.isInitialized) return
+        if (frameWeb.visibility == View.VISIBLE) {
+            frameWeb.loadUrl("about:blank")
+        }
+        frameWeb.visibility = View.GONE
     }
 
     /**
@@ -1280,6 +1441,7 @@ class MainActivity : Activity() {
 
     /** Shows the clip when the feed publishes one, otherwise the still. */
     private fun showMedia(camera: CctvCamera) {
+        releaseWebPlayer()
         stopClip()
         clearStillRefresh()
         mjpegPlayer?.stop()
@@ -1407,7 +1569,13 @@ class MainActivity : Activity() {
 
                 override fun onPlayerError(error: PlaybackException) {
                     main.removeCallbacks(timeoutRunnable)
-                    Log.w(TAG, "clip failed: ${error.errorCodeName}")
+                    val httpError =
+                        error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
+                    Log.w(
+                        TAG,
+                        "clip failed: ${error.errorCodeName} (${error.cause?.message})" +
+                            (httpError?.let { " code=${it.responseCode} at ${it.dataSpec.uri}" } ?: ""),
+                    )
                     if (selected?.id == camera.id) showStill(camera)
                 }
             })
@@ -1892,6 +2060,7 @@ class MainActivity : Activity() {
         unregisterWatchAlertReceiver()
         super.onPause()
         webView.onPause()
+        if (this::frameWeb.isInitialized) frameWeb.onPause()
         opsWallController.onPause()
         clearStillRefresh()
         mjpegPlayer?.stop()
@@ -1905,6 +2074,7 @@ class MainActivity : Activity() {
         ServiceWatchService.appVisible = true
         registerWatchAlertReceiver()
         webView.onResume()
+        if (this::frameWeb.isInitialized) frameWeb.onResume()
         // Coming back from the background is where Android can hand the WebView
         // a GPU surface that Cesium's context cannot draw into. The page checks
         // for that and rebuilds itself; see checkRender() in app.js.
@@ -1913,7 +2083,7 @@ class MainActivity : Activity() {
         pushServiceWatchAlertHistory()
         opsWallController.onResume()
         if (cameraPanel.visibility == View.VISIBLE) {
-            selected?.let { camera -> showMedia(camera) }
+            selected?.let { camera -> showCameraMedia(camera) }
         }
     }
 
@@ -1929,6 +2099,10 @@ class MainActivity : Activity() {
         io.shutdownNow()
         (webView.parent as? android.view.ViewGroup)?.removeView(webView)
         webView.destroy()
+        if (this::frameWeb.isInitialized) {
+            (frameWeb.parent as? android.view.ViewGroup)?.removeView(frameWeb)
+            frameWeb.destroy()
+        }
         super.onDestroy()
     }
 }
