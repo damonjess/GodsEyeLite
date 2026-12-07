@@ -110,6 +110,37 @@
     return typeof window.GEVAndroid === 'object' ? window.GEVAndroid : null;
   }
 
+  /**
+   * One OFAC lookup, cached per IMO. The native index is already in memory, so
+   * this is a cheap synchronous call, but it is wrapped because a WebView
+   * bridge can be absent (desktop preview) or throw.
+   */
+  const sanctionsCache = new Map();
+
+  function sanctionsHit(subject) {
+    const imo = Number(subject && subject.imo) || 0;
+    const name = String((subject && subject.name) || '');
+    if (!imo && !name) return null;
+    const key = imo ? 'imo:' + imo : 'name:' + name;
+    if (sanctionsCache.has(key)) return sanctionsCache.get(key);
+    let hit = null;
+    try {
+      const native = bridge();
+      if (native && typeof native.checkSanctions === 'function') {
+        const raw = native.checkSanctions(JSON.stringify({ imo, name }));
+        // An empty answer means the index is still loading. Do not cache it,
+        // or a tap made during startup would never show its badge.
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.hit) hit = parsed;
+      }
+    } catch (err) {
+      hit = null;
+    }
+    sanctionsCache.set(key, hit);
+    return hit;
+  }
+
   function log(msg) {
     const api = bridge();
     if (api && typeof api.log === 'function') api.log('ships: ' + msg);
@@ -870,6 +901,18 @@
     if (rec.imo) idBits.unshift('IMO ' + rec.imo);
     if (rec.callSign) idBits.push('CALLSIGN ' + rec.callSign);
     state.ui.sub.textContent = idBits.join(' \u00b7 ');
+
+    // OFAC cross-check: an exact IMO is a firm identifier, so the badge states
+    // which field matched. Nothing is shown when the index has no entry.
+    const sdn = sanctionsHit({ imo: rec.imo || 0, name: rec.name || '' });
+    if (sdn) {
+      state.ui.badge.textContent = 'OFAC ' + (sdn.programs || 'SDN');
+      state.ui.badge.style.color = '#ff8a6a';
+      state.ui.badge.style.borderColor = '#ff8a6a88';
+      state.ui.card.style.borderLeftColor = '#ff8a6a';
+      state.ui.sub.textContent =
+        idBits.join(' \u00b7 ') + '  \u00b7  SANCTIONED: ' + sdn.name;
+    }
 
     // Photo: credit sits on the image, so it can never push the card taller.
     if (photo && photo.src) {

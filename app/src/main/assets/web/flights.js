@@ -141,6 +141,31 @@
     return typeof window.GEVAndroid === 'object' ? window.GEVAndroid : null;
   }
 
+  /** OFAC lookup for an airframe, cached per hex so a card update is free. */
+  const sanctionsCache = new Map();
+
+  function sanctionsHit(rec) {
+    if (!rec) return null;
+    const reg = String(rec.reg || '');
+    if (!reg) return null;
+    if (sanctionsCache.has(rec.hex)) return sanctionsCache.get(rec.hex);
+    let hit = null;
+    try {
+      const native = bridge();
+      if (native && typeof native.checkSanctions === 'function') {
+        const raw = native.checkSanctions(JSON.stringify({ reg }));
+        // Empty means the index is still loading; ask again on the next update.
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.hit) hit = parsed;
+      }
+    } catch (err) {
+      hit = null;
+    }
+    sanctionsCache.set(rec.hex, hit);
+    return hit;
+  }
+
   function log(message) {
     const api = bridge();
     if (api && typeof api.log === 'function') api.log('flights: ' + message);
@@ -2674,7 +2699,10 @@
             ? rec.airline.n
             : '',
     );
-    set('fcSub', [rec.reg, typeName(rec.type)].filter(Boolean).join(' \u00b7 ') || rec.hex.toUpperCase());
+    const sdn = sanctionsHit(rec);
+    const subBits = [rec.reg, typeName(rec.type)].filter(Boolean).join(' \u00b7 ') || rec.hex.toUpperCase();
+    set('fcSub', sdn ? subBits + '  \u00b7  SANCTIONED: ' + sdn.name : subBits);
+    set('fcMil', sdn ? 'OFAC SDN' : rec.military ? 'MIL' : '');
     state.ui.card.style.borderLeftColor = emergBadge
       ? emergBadge.c
       : rec.military

@@ -168,6 +168,8 @@ class MainActivity : Activity() {
     private var clipPlayer: ExoPlayer? = null
     private val insecam by lazy { InsecamRepository(this) }
     private val opentopia by lazy { OpentopiaRepository(this) }
+    private val sanctions by lazy { SanctionsRepository(this) }
+    private val sanctionsLoading = java.util.concurrent.atomic.AtomicBoolean(false)
     private var mjpegPlayer: MjpegStreamPlayer? = null
     private var stillRefresh: Runnable? = null
     private var skylineStarted = false
@@ -397,6 +399,13 @@ class MainActivity : Activity() {
                     emptyList()
                 }
             if (loaded.isNotEmpty()) pushCameraList(loaded)
+        }
+        io.execute {
+            // Treasury's sanctions list, used to flag ships and aircraft that
+            // the app is already showing. Loaded after the pins so it can never
+            // delay the globe; a failure just leaves the lookup empty.
+            runCatching { sanctions.load() }
+                .onFailure { Log.w(TAG, "sanctions load failed: ${it.message}") }
         }
     }
 
@@ -1388,6 +1397,39 @@ class MainActivity : Activity() {
             main.post {
                 this@MainActivity.refreshInsecamCatalog()
                 this@MainActivity.refreshOpentopiaCatalog()
+            }
+        }
+
+        /**
+         * OFAC cross-check for one tapped ship or aircraft. The index is built
+         * once at startup; if it is not ready yet this loads it, then answers.
+         * Returns `{}` when the subject is not listed.
+         */
+        @JavascriptInterface
+        fun checkSanctions(queryJson: String): String {
+            val repo = this@MainActivity.sanctions
+            // Never download on the WebView thread. Until the index is in memory
+            // an empty string means "not ready": the caller skips the badge and
+            // asks again later, instead of caching a miss that would be wrong.
+            if (!repo.ready) {
+                if (this@MainActivity.sanctionsLoading.compareAndSet(false, true)) {
+                    this@MainActivity.io.execute {
+                        try {
+                            repo.load()
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "sanctions load failed", t)
+                        } finally {
+                            this@MainActivity.sanctionsLoading.set(false)
+                        }
+                    }
+                }
+                return ""
+            }
+            return try {
+                repo.matchJson(queryJson)
+            } catch (t: Throwable) {
+                Log.w(TAG, "sanctions lookup failed", t)
+                ""
             }
         }
 
