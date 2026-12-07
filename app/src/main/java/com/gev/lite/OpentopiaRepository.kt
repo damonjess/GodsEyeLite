@@ -96,22 +96,42 @@ class OpentopiaRepository(private val cacheDir: File) {
         val cached = readCache()
         if (cached != null && cached.cameras.isNotEmpty()) {
             Log.i(TAG, "loaded ${cached.cameras.size} cached cameras")
-            onUpdate(cached.cameras)
+            onUpdate(placeOnGlobe(cached.cameras))
         }
 
         val fresh = !forceRefresh && cached != null && cached.cameras.isNotEmpty() &&
             now - cached.atMs < CATALOG_INTERVAL_MS
-        if (fresh) return cached!!.cameras
+        if (fresh) return placeOnGlobe(cached!!.cameras)
 
         val crawled = crawl()
         if (crawled.isEmpty()) {
             Log.w(TAG, "crawl produced nothing; keeping the cached catalog")
-            return cached?.cameras.orEmpty()
+            return placeOnGlobe(cached?.cameras.orEmpty())
         }
         writeCache(crawled, now)
-        onUpdate(crawled)
-        Log.i(TAG, "finished crawl: ${crawled.size} cameras")
-        return crawled
+        val placed = placeOnGlobe(crawled)
+        onUpdate(placed)
+        Log.i(TAG, "finished crawl: ${crawled.size} cameras, ${placed.size} placeable")
+        return placed
+    }
+
+    /**
+     * Turns a crawled catalog into what the globe may draw: cameras the
+     * directory can actually locate, spread so a shared point is not one dot.
+     *
+     * The cached file keeps the directory's own numbers, so this runs on every
+     * load and the rule can improve without a re-crawl — and so the jitter can
+     * never accumulate across launches.
+     */
+    internal fun placeOnGlobe(cameras: List<CctvCamera>): List<CctvCamera> {
+        val placeable = CameraPlacement.placeable(cameras)
+        val dropped = cameras.size - placeable.size
+        if (dropped > 0) {
+            Log.i(TAG, "dropped $dropped of ${cameras.size} cameras pinned on an IP-default point")
+        }
+        return PinSpiral.spread(placeable, { it.lat }, { it.lon }) { camera, lat, lon ->
+            camera.copy(lat = lat, lon = lon)
+        }
     }
 
     private fun listingUrl(page: Int) =

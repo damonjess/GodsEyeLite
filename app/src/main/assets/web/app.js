@@ -792,9 +792,13 @@
   function updateCountLabel() {
     const hint = document.getElementById('hint');
     if (!hint) return;
-    const total = state.cameras.length;
+    // Only cameras that survived the reachability probe count: the header and
+    // the drawer already leave the dead ones out, so a denominator that still
+    // included them read "21,405 of 23,144" for a globe holding 21,405 pins.
+    let total = 0;
+    for (const count of state.packCounts.values()) total += count.total;
     const shown = state.matchCount;
-    if (total === 0) {
+    if (state.cameras.length === 0) {
       hint.textContent = 'Loading cameras…';
       return;
     }

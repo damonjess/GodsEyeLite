@@ -74,6 +74,13 @@ class MainActivity : Activity() {
         const val STILL_REFRESH_MS = 10_000L
 
         /**
+         * How many times one sweep may re-run to cover cameras that arrived
+         * while it was probing. Each pass only probes ids without a verdict, so
+         * the second pass is cheap and a third is almost always empty.
+         */
+        const val HEALTH_SWEEP_PASSES = 3
+
+        /**
          * Caltrans' HLS host can take half a minute to answer a playlist, which
          * is why the stream looks dead at the default couple of seconds. The
          * panel shows the still underneath while this is happening.
@@ -172,6 +179,14 @@ class MainActivity : Activity() {
     private val sanctionsLoading = java.util.concurrent.atomic.AtomicBoolean(false)
     private val cameraHealth by lazy { CameraHealth(this) }
     private val healthProbing = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Set when cameras arrive while a health sweep is already running. */
+    private val healthResweep = java.util.concurrent.atomic.AtomicBoolean(false)
+    /**
+     * The newest Insecam list. The catalog streams in waves, so the sweep that
+     * started on the first wave has to be able to pick up the cameras that
+     * landed while it was probing.
+     */
+    @Volatile private var insecamEntries: List<InsecamEntry> = emptyList()
     private var mjpegPlayer: MjpegStreamPlayer? = null
     private var stillRefresh: Runnable? = null
     private var skylineStarted = false
@@ -424,6 +439,8 @@ class MainActivity : Activity() {
      */
     private fun pushInsecamEntries(entries: List<InsecamEntry>) {
         if (entries.isEmpty()) return
+        // Published before the probe is asked for, so a straggler sweep works
+        // from the most complete list the crawl has produced.
         // A camera the probe found dead stays off the globe even when the
         // directory lists it again: the verdict is cached for half a day, so an
         // interrupted prune cannot put a broken pin back on the next launch.
@@ -461,28 +478,44 @@ class MainActivity : Activity() {
      */
     private fun probeInsecamHealth(entries: List<InsecamEntry>) {
         if (entries.isEmpty() || io.isShutdown) return
-        if (!healthProbing.compareAndSet(false, true)) return
+        insecamEntries = entries
+        if (!healthProbing.compareAndSet(false, true)) {
+            // A sweep is running over an earlier, shorter list. The catalog is
+            // still streaming in, so remember that another pass is owed instead
+            // of dropping it; otherwise everything after the first wave stayed
+            // unchecked — and its dead pins stayed on the globe — until the
+            // next launch.
+            healthResweep.set(true)
+            return
+        }
         io.execute {
             try {
-                // sweep() hands back only cameras that failed twice running; a
-                // single failure is hidden from the globe but left in the
-                // catalog, so one bad afternoon cannot erase a working layer.
-                val pruned = cameraHealth.sweep(entries.associate { it.id to it.streamUrl })
-                val hidden = cameraHealth.unreachable
-                // Hiding them is not enough: the directory keeps listing cameras
-                // that have gone away, so without this the same dead pins come
-                // back on every launch and the layer always looks half broken.
-                if (pruned.isNotEmpty()) insecam.retain(pruned)
-                if (hidden.isNotEmpty()) {
-                    // Drop them from the Kotlin-side list too, so the header's
-                    // camera count matches what the globe is actually showing.
-                    main.post {
-                        if (isFinishing) return@post
-                        hidden.forEach { cameras.remove(it) }
-                        status.text = buildStatusLine(cameras.values.toList())
+                var pass = 0
+                do {
+                    // sweep() hands back only cameras that failed twice running; a
+                    // single failure is hidden from the globe but left in the
+                    // catalog, so one bad afternoon cannot erase a working layer.
+                    // Cameras with a fresh verdict are skipped, so a second pass
+                    // only costs the ones that arrived mid-sweep.
+                    val batch = insecamEntries
+                    val pruned = cameraHealth.sweep(batch.associate { it.id to it.streamUrl })
+                    val hidden = cameraHealth.unreachable
+                    // Hiding them is not enough: the directory keeps listing cameras
+                    // that have gone away, so without this the same dead pins come
+                    // back on every launch and the layer always looks half broken.
+                    if (pruned.isNotEmpty()) insecam.retain(pruned)
+                    if (hidden.isNotEmpty()) {
+                        // Drop them from the Kotlin-side list too, so the header's
+                        // camera count matches what the globe is actually showing.
+                        main.post {
+                            if (isFinishing) return@post
+                            hidden.forEach { cameras.remove(it) }
+                            status.text = buildStatusLine(cameras.values.toList())
+                        }
                     }
-                }
-                pushCameraHealth()
+                    pushCameraHealth()
+                    pass++
+                } while (healthResweep.getAndSet(false) && pass < HEALTH_SWEEP_PASSES)
             } catch (t: Throwable) {
                 Log.w(TAG, "camera health sweep failed", t)
             } finally {

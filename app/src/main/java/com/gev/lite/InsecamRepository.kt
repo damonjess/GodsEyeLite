@@ -10,9 +10,6 @@ import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 data class InsecamEntry(
     val id: String,
@@ -62,12 +59,6 @@ class InsecamRepository(
          */
         private const val MIN_CATALOG_FOR_PRUNE = 2000
         /**
-         * Furthest a shared-coordinate pin is ever moved from the source's own
-         * point: 0.009° is a kilometre of latitude, and less of longitude away
-         * from the equator.
-         */
-        private const val MAX_JITTER_DEGREES = 0.009
-        /**
          * How long a camera the probe deleted stays deleted. The seed asset and
          * the directory both still carry it, so the blocklist is what keeps it
          * off the globe until a probe can reach it again.
@@ -82,6 +73,20 @@ class InsecamRepository(
             "CA", "AT", "CH", "ES", "SE", "NO", "PL", "AU", "BR", "TR",
             "RO", "FI", "BE", "DK", "MX", "AR", "IN", "IL", "GR", "PT",
         )
+
+        /**
+         * The directory publishes the image URL HTML-escaped, and the escaped
+         * ampersand is not harmless: `snap.jpg?JpegSize=M&amp;JpegCam=1` asks the
+         * camera for a parameter named `amp;JpegCam`, so every option after the
+         * first is silently dropped. Panasonic cams fall back to a default
+         * resolution rather than failing, which is exactly the kind of bad frame
+         * that looks like a broken stream.
+         */
+        internal fun cleanStreamUrl(raw: String): String = raw
+            .replace("&amp;", "&", ignoreCase = true)
+            .replace("&#38;", "&")
+            .replace("&#x26;", "&", ignoreCase = true)
+            .trim()
 
         private val VIEW_ID_RE = Regex("""/en/view/(\d+)/?""")
         private val IMG_ID0_A = Regex(
@@ -451,7 +456,8 @@ class InsecamRepository(
         if (rateLimitHits.get() >= 6) return null
         val html = httpGet("http://www.insecam.org/en/view/$id/", rateLimitHits) ?: return null
         val streamUrl = (IMG_ID0_A.find(html) ?: IMG_ID0_B.find(html) ?: IMG_IP_FALLBACK.find(html))
-            ?.groupValues?.get(1)?.trim()
+            ?.groupValues?.get(1)
+            ?.let(::cleanStreamUrl)
         val lat = LAT_RE.find(html)?.groupValues?.get(1)?.toDoubleOrNull()
         val lon = LON_RE.find(html)?.groupValues?.get(1)?.toDoubleOrNull()
 
@@ -483,40 +489,10 @@ class InsecamRepository(
      * only on the way out to the globe: the cache keeps the raw coordinates, so
      * repeated loads cannot keep drifting the same pin.
      */
-    internal fun applySpiralJitter(entries: List<InsecamEntry>): List<InsecamEntry> {
-        fun bucket(e: InsecamEntry) = "${(e.lat * 10_000).toLong()}:${(e.lon * 10_000).toLong()}"
-
-        // The bucket's size is needed up front: a spiral whose radius depends
-        // only on the camera's index piles everything past the fourth onto the
-        // cap and turns a stack into a dense ring.
-        val totals = HashMap<String, Int>()
-        for (e in entries) {
-            val key = bucket(e)
-            totals[key] = (totals[key] ?: 0) + 1
+    internal fun applySpiralJitter(entries: List<InsecamEntry>): List<InsecamEntry> =
+        PinSpiral.spread(entries, { it.lat }, { it.lon }) { entry, lat, lon ->
+            entry.copy(lat = lat, lon = lon)
         }
-        val seen = HashMap<String, Int>()
-        return entries.map { e ->
-            val key = bucket(e)
-            val idx = seen.getOrDefault(key, 0)
-            seen[key] = idx + 1
-            val count = totals[key] ?: 1
-            if (idx == 0 || count <= 1) {
-                e
-            } else {
-                // Vogel spiral inside the disc: radius rises with the square root
-                // of the camera's share of the stack, so seven cameras land at
-                // seven different distances instead of on one rim. The divisor
-                // has a floor, so three cameras huddle a few hundred metres
-                // apart while a hundred still fill the kilometre.
-                val angle = idx * 2.3999632
-                val radius = MAX_JITTER_DEGREES * sqrt(idx.toDouble() / maxOf(count, 12))
-                e.copy(
-                    lat = (e.lat + radius * sin(angle)).coerceIn(-85.0, 85.0),
-                    lon = (e.lon + radius * cos(angle)).coerceIn(-180.0, 180.0),
-                )
-            }
-        }
-    }
 
     /**
      * Reads the catalog at any age, seeding from the bundled asset when the disk
