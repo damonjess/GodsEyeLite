@@ -317,9 +317,8 @@
     fly.dataset.action = 'fly';
     fly.textContent = 'FLY ↗';
     actions.appendChild(fly);
-    // Insecam is the only pack that discovers cameras at runtime, so only it
-    // gets a manual refresh.
-    if (pack.key === 'insecam') {
+    // Only the catalogs that discover cameras at runtime can be refreshed.
+    if (pack.key === 'insecam' || pack.key === 'opentopia') {
       const refresh = document.createElement('button');
       refresh.type = 'button';
       refresh.className = 'cam-mini';

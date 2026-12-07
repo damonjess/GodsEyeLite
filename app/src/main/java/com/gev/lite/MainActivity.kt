@@ -154,6 +154,7 @@ class MainActivity : Activity() {
     private var cameraFlushScheduled = false
     /** Guards the drawer's manual refresh so two taps cannot run two sweeps. */
     private val insecamRefreshing = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val opentopiaRefreshing = java.util.concurrent.atomic.AtomicBoolean(false)
     private var selected: CctvCamera? = null
     private var globeReady = false
     private var pendingWatchAlertConfig: ServiceWatchConfig? = null
@@ -166,6 +167,7 @@ class MainActivity : Activity() {
     }
     private var clipPlayer: ExoPlayer? = null
     private val insecam by lazy { InsecamRepository(this) }
+    private val opentopia by lazy { OpentopiaRepository(this) }
     private var mjpegPlayer: MjpegStreamPlayer? = null
     private var stillRefresh: Runnable? = null
     private var skylineStarted = false
@@ -386,6 +388,16 @@ class MainActivity : Activity() {
             // reconciles cameras whose name, stream or position changed.
             main.post { if (!isFinishing) pushCameras() }
         }
+        io.execute {
+            // Second keyless catalog. Its own thread, so a slow directory can
+            // never delay the Insecam sweep or the bundled packs.
+            val loaded = runCatching { opentopia.load { list -> pushCameraList(list) } }
+                .getOrElse {
+                    Log.w(TAG, "opentopia failed: ${it.message}")
+                    emptyList()
+                }
+            if (loaded.isNotEmpty()) pushCameraList(loaded)
+        }
     }
 
     /**
@@ -416,10 +428,22 @@ class MainActivity : Activity() {
                 category = "scenic",
             )
         }
+        pushCameraList(converted)
+    }
+
+    /**
+     * Merges one source's cameras into the globe.
+     *
+     * Only ids the globe has never seen are batched, the same way Insecam's
+     * stages are handled: re-sending a whole list makes the WebView throw away
+     * and rebuild every point primitive.
+     */
+    private fun pushCameraList(list: List<CctvCamera>) {
+        if (list.isEmpty()) return
         main.post {
             if (isFinishing) return@post
             val fresh = ArrayList<CctvCamera>()
-            for (camera in converted) {
+            for (camera in list) {
                 if (cameras.put(camera.id, camera) == null) fresh.add(camera)
             }
             status.text = buildStatusLine(cameras.values.toList())
@@ -449,6 +473,20 @@ class MainActivity : Activity() {
                 Log.w(TAG, "insecam refresh failed", t)
             } finally {
                 insecamRefreshing.set(false)
+            }
+        }
+    }
+
+    /** Drawer refresh for the second keyless catalog. */
+    private fun refreshOpentopiaCatalog() {
+        if (io.isShutdown || !opentopiaRefreshing.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                opentopia.load(forceRefresh = true) { list -> pushCameraList(list) }
+            } catch (t: Throwable) {
+                Log.w(TAG, "opentopia refresh failed", t)
+            } finally {
+                opentopiaRefreshing.set(false)
             }
         }
     }
@@ -740,6 +778,17 @@ class MainActivity : Activity() {
                 .put("key", "insecam")
                 .put("label", "Insecam (IP Cams)")
                 .put("credit", "Insecam (GeoIP approx.)")
+                .put("region", "world")
+                .put("category", "scenic")
+                .put("centerLat", 52.5)
+                .put("centerLon", -1.5)
+                .put("flyHeightM", 1_800_000.0),
+        )
+        array.put(
+            JSONObject()
+                .put("key", "opentopia")
+                .put("label", "Open Webcams")
+                .put("credit", "Opentopia (public webcams)")
                 .put("region", "world")
                 .put("category", "scenic")
                 .put("centerLat", 52.5)
@@ -1336,7 +1385,10 @@ class MainActivity : Activity() {
         /** Camera drawer's Insecam refresh action. */
         @JavascriptInterface
         fun refreshCameras() {
-            main.post { this@MainActivity.refreshInsecamCatalog() }
+            main.post {
+                this@MainActivity.refreshInsecamCatalog()
+                this@MainActivity.refreshOpentopiaCatalog()
+            }
         }
 
         @JavascriptInterface
