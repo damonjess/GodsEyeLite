@@ -491,6 +491,21 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * A camera that accepted the connection but never painted a frame is no more
+     * useful than one that refused it. Count it the way the probe does, so a
+     * repeat offender is deleted from the catalog, and take its pin off the globe
+     * for this run.
+     */
+    private fun noteUnplayable(id: String) {
+        if (io.isShutdown) return
+        io.execute {
+            cameraHealth.applyResults(mapOf(id to false), System.currentTimeMillis())
+            if (cameraHealth.prunable.contains(id)) insecam.retain(setOf(id))
+            evaluate("window.GEVLite && GEVLite.markCameraDead(${JSONArray().put(id)})")
+        }
+    }
+
     /** Sends the ids the probe found unreachable to the globe. */
     private fun pushCameraHealth() {
         val json = JSONArray().apply { cameraHealth.unreachable.forEach { put(it) } }
@@ -1169,6 +1184,13 @@ class MainActivity : Activity() {
             mjpegPlayer = MjpegStreamPlayer(frameImage) { stateText ->
                 if (selected?.id == camera.id) {
                     cameraCredit.text = "${camera.credit}  ·  $stateText"
+                }
+                if (stateText.startsWith("NO VIDEO")) {
+                    noteUnplayable(camera.id)
+                } else if (stateText.startsWith("LIVE")) {
+                    evaluate(
+                        "window.GEVLite && GEVLite.clearCameraDead(${JSONObject.quote(camera.id)})",
+                    )
                 }
             }.also { it.start(camera.videoUrl) }
             return

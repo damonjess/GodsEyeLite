@@ -158,6 +158,8 @@
     tokenApplied: false,
     /** Ids whose stream refused the native reachability probe. */
     deadCams: new Set(),
+    /** Cameras that connected but never painted a frame, hidden for this run. */
+    unplayable: new Set(),
   };
 
   // ── Android bridge ─────────────────────────────────────────────────────────
@@ -252,11 +254,19 @@
    * cannot disagree. This is intentionally a pure predicate: filters call it
    * in place and never rebuild the PointPrimitiveCollection.
    */
+  /**
+   * True when a camera is off the globe: either the reachability probe refused
+   * it, or opening it proved it cannot paint a frame.
+   */
+  function isCameraDead(id) {
+    return state.deadCams.has(id) || state.unplayable.has(id);
+  }
+
   function cameraMatches(camera) {
     if (!state.camerasOn) return false;
     // A camera the probe could not reach is not offered: tapping it could only
     // ever show OFFLINE. The drawer's count line still reports the totals.
-    if (state.deadCams.has(camera.id)) return false;
+    if (isCameraDead(camera.id)) return false;
     if (state.hidden.has(camera.pack)) return false;
     if (!isFinite(camera.lat) || !isFinite(camera.lon)) return false;
     if (state.region !== 'world' && state.region !== 'near') {
@@ -694,7 +704,7 @@
       }
       // A camera the probe found unreachable is off the globe, so it must not
       // inflate the drawer's totals: the count has to match the pins.
-      const offline = state.deadCams.has(camera.id);
+      const offline = isCameraDead(camera.id);
       if (!offline) {
         count.total++;
         if (camera.videoUrl) count.live++;
@@ -859,20 +869,117 @@
         return;
       }
 
-      const picked = viewer.scene.pick(movement.position);
-      if (!Cesium.defined(picked)) return;
-      // Accept the id whether Cesium surfaces it on the picked object or on the
-      // underlying primitive.
-      const id =
-        typeof picked.id === 'string'
-          ? picked.id
-          : picked.primitive && typeof picked.primitive.id === 'string'
-            ? picked.primitive.id
-            : null;
-      if (!id) return;
-      const api = bridge();
-      if (api && typeof api.openCamera === 'function') api.openCamera(id);
+      // A dense cluster puts dozens of pins within a couple of pixels, and
+      // scene.pick returns whichever one the GPU happens to report — so tapping
+      // a dot could open a camera from a different town. Ask instead which
+      // cameras are actually under the finger, and offer them when more than one
+      // is: the pin a tap lands on has to be the pin that opens.
+      const nearby = camerasNearPoint(movement.position);
+      if (nearby.length === 0) {
+        hidePickList();
+        return;
+      }
+      if (nearby.length === 1) {
+        hidePickList();
+        openCameraById(nearby[0].id);
+        return;
+      }
+      showPickList(nearby, movement.position);
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+  }
+
+  function openCameraById(id) {
+    const api = bridge();
+    if (api && typeof api.openCamera === 'function') api.openCamera(id);
+  }
+
+  /**
+   * Cameras whose pin sits within [radiusPx] of a screen point, nearest first.
+   *
+   * Screen space on purpose: the question is which dots the finger is on, not
+   * which primitive the renderer happened to report for that pixel.
+   */
+  function camerasNearPoint(position, radiusPx = 14) {
+    const scene = state.viewer && state.viewer.scene;
+    if (!scene) return [];
+    const project =
+      Cesium.SceneTransforms.worldToWindowCoordinates ||
+      Cesium.SceneTransforms.wgs84ToWindowCoordinates;
+    // Without this a tap near the horizon could resolve to a pin on the far
+    // side of the planet showing through the globe.
+    const occluder = new Cesium.EllipsoidalOccluder(
+      Cesium.Ellipsoid.WGS84,
+      scene.camera.positionWC,
+    );
+    const found = [];
+    for (const camera of state.cameras) {
+      if (!cameraMatches(camera)) continue;
+      const cartesian = state.positions.get(camera.id);
+      if (!cartesian || !occluder.isPointVisible(cartesian)) continue;
+      const point = project(scene, cartesian);
+      if (!point) continue;
+      const dx = point.x - position.x;
+      const dy = point.y - position.y;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+      if (distance <= radiusPx) found.push({ camera, distance });
+    }
+    found.sort((a, b) => a.distance - b.distance);
+    return found.map((entry) => entry.camera);
+  }
+
+  function ensurePickList() {
+    let host = document.getElementById('pickList');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'pickList';
+      host.hidden = true;
+      document.body.appendChild(host);
+    }
+    return host;
+  }
+
+  function hidePickList() {
+    const host = document.getElementById('pickList');
+    if (host) host.hidden = true;
+  }
+
+  /** Lists the cameras stacked under one tap so the choice is the user's. */
+  function showPickList(cameras, position) {
+    const host = ensurePickList();
+    host.textContent = '';
+
+    const title = document.createElement('div');
+    title.className = 'pick-title';
+    title.textContent = cameras.length + ' cameras here';
+    host.appendChild(title);
+
+    for (const camera of cameras.slice(0, 10)) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'pick-row';
+      row.textContent = camera.name || camera.id;
+      row.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        hidePickList();
+        openCameraById(camera.id);
+      });
+      host.appendChild(row);
+    }
+
+    host.hidden = false;
+    // Beside the tap, kept inside the screen.
+    const rect = host.getBoundingClientRect();
+    const left = Math.min(
+      Math.max(8, position.x - rect.width / 2),
+      window.innerWidth - rect.width - 8,
+    );
+    const top = Math.min(
+      Math.max(120, position.y + 16),
+      window.innerHeight - rect.height - 8,
+    );
+    host.style.left = left + 'px';
+    host.style.top = top + 'px';
   }
 
   // ── Camera thumbnails ──────────────────────────────────────────────────────
@@ -1481,7 +1588,7 @@
     return {
       // Counted from the cameras that are actually placeable rather than by
       // subtracting a set that also holds ids pruned before they were ever sent.
-      total: state.cameras.filter((camera) => !state.deadCams.has(camera.id)).length,
+      total: state.cameras.filter((camera) => !isCameraDead(camera.id)).length,
       shown: state.matchCount,
       visiblePins: state.visibleCount,
       live,
@@ -1674,6 +1781,27 @@
       state.deadCams = new Set(Array.isArray(ids) ? ids.map(String) : []);
       applyFilters();
       return state.deadCams.size;
+    },
+
+    /**
+     * Hides a camera that connected but never painted a frame. Kept apart from
+     * `deadCams` because that set is replaced on every sweep: a camera that
+     * failed in front of the user stays hidden for the run, while the native
+     * side counts it as a health failure so a repeat offender is deleted.
+     */
+    markCameraDead(ids) {
+      const list = Array.isArray(ids) ? ids : [ids];
+      for (const id of list) {
+        if (id) state.unplayable.add(String(id));
+      }
+      applyFilters();
+      return state.unplayable.size;
+    },
+
+    /** A stream that does paint a frame is not dead after all. */
+    clearCameraDead(id) {
+      if (state.unplayable.delete(String(id))) applyFilters();
+      return state.unplayable.size;
     },
     setIonToken(token) {
       applyIonToken(token);
@@ -1906,11 +2034,11 @@
         satellitesOn: state.satellitesOn,
         offlineCameras: state.deadCams.size,
         liveCameras: state.cameras.filter(
-          (camera) => !!camera.videoUrl && !state.deadCams.has(camera.id),
-        ).length,
-        stillCameras: state.cameras.filter(
-          (camera) => !camera.videoUrl && !state.deadCams.has(camera.id),
-        ).length,
+                    (camera) => !!camera.videoUrl && !isCameraDead(camera.id),
+      ).length,
+      stillCameras: state.cameras.filter(
+        (camera) => !camera.videoUrl && !isCameraDead(camera.id),
+      ).length,
         tokenApplied: state.tokenApplied,
         // Imagery diagnostics: a layer that exists but is not attached to the
         // globe is the difference between "tiles load" and "the globe shows them".

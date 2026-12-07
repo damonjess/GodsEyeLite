@@ -25,6 +25,13 @@ class MjpegStreamPlayer(
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 10_000
         private const val MAX_FRAME_BYTES = 2 * 1024 * 1024
+        /**
+         * How long a stream may run without a decodable JPEG before it is called
+         * out. Plenty of IP cameras accept the connection and then send bytes
+         * that never form a frame; without this the panel sat on "Loading
+         * frame…" over noise forever.
+         */
+        private const val FIRST_FRAME_TIMEOUT_MS = 12_000L
         private const val MIN_FRAME_INTERVAL_MS = 120L // ~8 fps cap
         private const val SNAPSHOT_REFRESH_MS = 4_000L
         private const val UA =
@@ -81,8 +88,15 @@ class MjpegStreamPlayer(
                 var capturing = false
                 var prev = -1
                 var lastUiMs = 0L
+                val openedAt = System.currentTimeMillis()
 
                 while (!stopped.get()) {
+                    if (!gotAnyFrame &&
+                        System.currentTimeMillis() - openedAt > FIRST_FRAME_TIMEOUT_MS
+                    ) {
+                        postStatus("NO VIDEO (no frame received)")
+                        return
+                    }
                     val b = input.read()
                     if (b == -1) break
 
