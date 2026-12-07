@@ -425,6 +425,7 @@ class MainActivity : Activity() {
                     emptyList()
                 }
             if (loaded.isNotEmpty()) pushCameraList(loaded)
+            pushOpentopiaHidden()
         }
         io.execute {
             // Treasury's sanctions list, used to flag ships and aircraft that
@@ -523,6 +524,11 @@ class MainActivity : Activity() {
                 Log.w(TAG, "camera health sweep failed", t)
             } finally {
                 healthProbing.set(false)
+                // Close the window where a camera arrived between the loop's
+                // last check and this flag clearing: that request set the
+                // pending flag but found the runner gone, so nothing would
+                // have picked it up until the next launch.
+                if (healthResweep.get()) probeInsecamHealth(insecamEntries)
             }
         }
     }
@@ -544,8 +550,13 @@ class MainActivity : Activity() {
 
     /** Sends the ids the probe found unreachable to the globe. */
     private fun pushCameraHealth() {
-        val json = JSONArray().apply { cameraHealth.unreachable.forEach { put(it) } }
+        val unreachable = cameraHealth.unreachable
+        val json = JSONArray().apply { unreachable.forEach { put(it) } }
         evaluate("window.GEVLite && GEVLite.setCameraHealth($json)")
+        // Dead Insecam cameras are filtered out before they are ever sent, so
+        // the drawer cannot count them itself the way it counts a pack's own
+        // pins. Tell it how many were held back.
+        evaluate("window.GEVLite && GEVLite.setPackHidden('insecam', ${unreachable.size})")
     }
 
     /**
@@ -600,12 +611,24 @@ class MainActivity : Activity() {
         io.execute {
             try {
                 opentopia.load(forceRefresh = true) { list -> pushCameraList(list) }
+                pushOpentopiaHidden()
             } catch (t: Throwable) {
                 Log.w(TAG, "opentopia refresh failed", t)
             } finally {
                 opentopiaRefreshing.set(false)
             }
         }
+    }
+
+    /**
+     * Tells the drawer how many of the directory's cameras were dropped because
+     * they sat on a coordinate that cannot locate them. Without this the pack
+     * simply looks smaller than the last time it was opened.
+     */
+    private fun pushOpentopiaHidden() {
+        val dropped = opentopia.lastDropped
+        if (dropped <= 0) return
+        evaluate("window.GEVLite && GEVLite.setPackHidden('opentopia', $dropped)")
     }
 
     private fun loadSkyline() {

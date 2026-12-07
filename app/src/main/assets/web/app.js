@@ -141,6 +141,9 @@
     cameraSearch: '',
     near: null, // { lat, lon, radiusKm }
     packCounts: new Map(),
+    /** Hidden counts the native side knows and the browser cannot: cameras
+     *  the directory could not locate, so they were never sent at all. */
+    packHidden: new Map(),
     matchCount: 0,
     visibleCount: 0,
     lastCullMs: 0,
@@ -699,6 +702,7 @@
           matching: 0,
           liveMatching: 0,
           stillMatching: 0,
+          hidden: 0,
         };
         counts.set(key, count);
       }
@@ -709,6 +713,10 @@
         count.total++;
         if (camera.videoUrl) count.live++;
         else count.still++;
+      } else {
+        // Counted so the drawer can say how many were held back instead of
+        // silently showing a smaller pack than the directory lists.
+        count.hidden++;
       }
       const match = cameraMatches(camera);
       if (match) {
@@ -800,6 +808,10 @@
     const shown = state.matchCount;
     if (state.cameras.length === 0) {
       hint.textContent = 'Loading cameras…';
+      return;
+    }
+    if (total === 0) {
+      hint.textContent = 'No cameras reachable right now';
       return;
     }
     if (!state.camerasOn) {
@@ -1574,6 +1586,7 @@
         live: count.liveMatching || 0,
         still: count.stillMatching || 0,
         matching: count.matching || 0,
+        hidden: (count.hidden || 0) + (state.packHidden.get(pack.key) || 0),
         on: !state.hidden.has(pack.key),
         color: colorFor(pack.key),
       };
@@ -1816,6 +1829,19 @@
       decorateCameras();
       updateCredits();
       applyFilters();
+    },
+
+    /**
+     * Cameras a pack's directory lists but the globe cannot show, for reasons
+     * the browser never sees: the native side drops them before they are sent.
+     */
+    setPackHidden(key, count) {
+      if (!key) return 0;
+      const hidden = Math.max(0, Number(count) || 0);
+      if (hidden) state.packHidden.set(String(key), hidden);
+      else state.packHidden.delete(String(key));
+      applyFilters();
+      return hidden;
     },
     setCameras(cameras) {
       state.cameras = Array.isArray(cameras) ? cameras : [];

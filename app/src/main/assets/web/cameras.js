@@ -300,6 +300,9 @@
       ' LIVE · ' +
       formatCount(pack.still) +
       ' STILL' +
+      // Cameras this pack lists but the globe holds back: unreachable, or
+      // pinned on a coordinate the directory cannot locate.
+      (pack.hidden ? ' · ' + formatCount(pack.hidden) + ' HIDDEN' : '') +
       (pack.matching !== pack.total ? ' · ' + formatCount(pack.matching) + ' SHOWN' : '');
     sub.appendChild(counts);
 

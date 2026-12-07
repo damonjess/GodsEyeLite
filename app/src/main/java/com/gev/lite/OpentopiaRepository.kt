@@ -87,6 +87,15 @@ class OpentopiaRepository(private val cacheDir: File) {
     private data class CachedCatalog(val atMs: Long, val cameras: List<CctvCamera>)
 
     /**
+     * How many cameras the last placement pass refused. The camera drawer
+     * reports it, so a smaller pack than yesterday reads as "these could not be
+     * located" rather than as silent data loss.
+     */
+    @Volatile
+    var lastDropped: Int = 0
+        private set
+
+    /**
      * Returns the catalog, walking the directory only when the cache is missing
      * or older than [CATALOG_INTERVAL_MS], or when [forceRefresh] is set.
      * [onUpdate] fires with the cached copy first so pins return immediately.
@@ -129,6 +138,7 @@ class OpentopiaRepository(private val cacheDir: File) {
     internal fun placeOnGlobe(cameras: List<CctvCamera>): List<CctvCamera> {
         val placeable = CameraPlacement.placeable(cameras)
         val dropped = cameras.size - placeable.size
+        lastDropped = dropped
         if (dropped > 0) {
             Log.i(TAG, "dropped $dropped of ${cameras.size} cameras pinned on an IP-default point")
         }
