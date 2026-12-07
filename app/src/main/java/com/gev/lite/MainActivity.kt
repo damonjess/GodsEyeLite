@@ -79,6 +79,12 @@ class MainActivity : Activity() {
          * the second pass is cheap and a third is almost always empty.
          */
         const val HEALTH_SWEEP_PASSES = 3
+        /**
+         * When a sweep has not finished by now, look again. A full pass over
+         * the catalog takes minutes, and Android can freeze the app in the
+         * middle of it; this is what makes the next check pick up the rest.
+         */
+        const val HEALTH_RETRY_MS = 15 * 60 * 1000L
 
         /**
          * Caltrans' HLS host can take half a minute to answer a playlist, which
@@ -181,6 +187,8 @@ class MainActivity : Activity() {
     private val healthProbing = java.util.concurrent.atomic.AtomicBoolean(false)
     /** Set when cameras arrive while a health sweep is already running. */
     private val healthResweep = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** The scheduled resume for a sweep that stopped before finishing. */
+    @Volatile private var healthRetry: Runnable? = null
     /**
      * The newest Insecam list. The catalog streams in waves, so the sweep that
      * started on the first wave has to be able to pick up the cameras that
@@ -497,6 +505,14 @@ class MainActivity : Activity() {
             return
         }
         io.execute {
+            // A phone that freezes the app mid-sweep leaves the rest of the
+            // catalog unprobed. Ask for another run while this one is still
+            // going: the work is lost with the process, but a resume scheduled
+            // from here survives a pause long enough to matter.
+            healthRetry?.let { main.removeCallbacks(it) }
+            val retry = Runnable { probeInsecamHealth(insecamEntries) }
+            healthRetry = retry
+            main.postDelayed(retry, HEALTH_RETRY_MS)
             try {
                 var pass = 0
                 do {
@@ -504,29 +520,35 @@ class MainActivity : Activity() {
                     // single failure is hidden from the globe but left in the
                     // catalog, so one bad afternoon cannot erase a working layer.
                     // Cameras with a fresh verdict are skipped, so a second pass
-                    // only costs the ones that arrived mid-sweep.
+                    // only costs the ones that arrived mid-sweep. Each batch of
+                    // probes is saved and published before the next one starts,
+                    // so an interrupted sweep still leaves its verdicts behind.
                     val batch = insecamEntries
-                    val pruned = cameraHealth.sweep(batch.associate { it.id to it.streamUrl })
-                    val hidden = cameraHealth.unreachable
+                    val report = cameraHealth.sweep(
+                        batch.associate { it.id to it.streamUrl },
+                        onProgress = { publishCameraHealth() },
+                    )
                     // Hiding them is not enough: the directory keeps listing cameras
                     // that have gone away, so without this the same dead pins come
                     // back on every launch and the layer always looks half broken.
-                    if (pruned.isNotEmpty()) insecam.retain(pruned)
-                    if (hidden.isNotEmpty()) {
-                        // Drop them from the Kotlin-side list too, so the header's
-                        // camera count matches what the globe is actually showing.
-                        main.post {
-                            if (isFinishing) return@post
-                            hidden.forEach { cameras.remove(it) }
-                            status.text = buildStatusLine(cameras.values.toList())
-                        }
+                    if (report.prunable.isNotEmpty()) insecam.retain(report.prunable)
+                    publishCameraHealth()
+                    // A sweep that stopped early — the app was frozen, the phone
+                    // interrupted the thread — leaves cameras without a verdict.
+                    // Take another pass at the rest now instead of waiting for
+                    // the next launch to finish the job.
+                    if (report.probed in 1 until report.total &&
+                        pass + 1 < HEALTH_SWEEP_PASSES
+                    ) {
+                        healthResweep.set(true)
                     }
-                    pushCameraHealth()
                     pass++
                 } while (healthResweep.getAndSet(false) && pass < HEALTH_SWEEP_PASSES)
             } catch (t: Throwable) {
                 Log.w(TAG, "camera health sweep failed", t)
             } finally {
+                main.removeCallbacks(retry)
+                healthRetry = null
                 healthProbing.set(false)
                 // Close the window where a camera arrived between the loop's
                 // last check and this flag clearing: that request set the
@@ -556,6 +578,22 @@ class MainActivity : Activity() {
                 insecam.retain(setOf(id))
             }
             evaluate("window.GEVLite && GEVLite.markCameraDead(${JSONArray().put(id)})")
+        }
+    }
+
+    /**
+     * Publishes the probe's verdicts after a batch of them.
+     *
+     * The drawer's HIDDEN count comes from the same set, so this also keeps it
+     * climbing while a sweep runs instead of jumping once at the end.
+     */
+    private fun publishCameraHealth() {
+        val hidden = cameraHealth.unreachable
+        main.post {
+            if (isFinishing) return@post
+            hidden.forEach { cameras.remove(it) }
+            status.text = buildStatusLine(cameras.values.toList())
+            pushCameraHealth()
         }
     }
 

@@ -62,10 +62,17 @@ class CameraHealth(private val cacheDir: File) {
         const val CONNECT_TIMEOUT_MS = 3_500
         const val READ_TIMEOUT_MS = 3_500
         /** How long one probe may spend pulling its first frame. */
-        const val FRAME_BUDGET_MS = 7_000L
+        const val FRAME_BUDGET_MS = 4_000L
         /** A frame larger than this is not worth judging; the camera is kept. */
         const val MAX_FRAME_BYTES = 1_500_000
         const val THREADS = 24
+        /**
+         * Probes per batch. Every batch is folded into the cache, written to
+         * disk and published before the next one starts, so a sweep that a
+         * phone freezes halfway still leaves its verdicts — and its hidden pins
+         * — behind.
+         */
+        const val PROBE_BATCH = 120
         /**
          * Budget per sweep. These probes go to the cameras themselves, never to
          * the directory, so a whole-catalog pass is cheap for the source and
@@ -90,7 +97,14 @@ class CameraHealth(private val cacheDir: File) {
     /** One complete-or-truncated JPEG found in a stream. */
     private class Frame(val bytes: ByteArray, val complete: Boolean)
 
-    private val verdicts = LinkedHashMap<String, Verdict>()
+    /** What one sweep covered, so a caller can tell a full pass from a partial one. */
+    internal class SweepReport(val probed: Int, val total: Int, val prunable: Set<String>)
+
+    /**
+     * Concurrent because the sweep writes while the UI thread reads
+     * [unreachable] after every batch; a plain map would throw under that.
+     */
+    private val verdicts = ConcurrentHashMap<String, Verdict>()
     private val loaded = AtomicBoolean(false)
 
     /**
@@ -149,40 +163,65 @@ class CameraHealth(private val cacheDir: File) {
      * Probes up to [MAX_PER_SWEEP] ids that have no fresh verdict. Blocking:
      * call it from a background thread.
      *
-     * @return the ids safe to delete, per [prunable].
+     * The catalog is checked in batches of [PROBE_BATCH], and each batch is
+     * folded in, saved and announced through [onProgress] before the next one
+     * starts. On a phone a full sweep takes minutes and Android may freeze the
+     * app in the middle of it: saving only at the end meant an interrupted
+     * sweep left every dead pin in place, and even a slow one published nothing
+     * until the last probe returned.
+     *
+     * A probe that dies only loses its own camera. Waiting on the whole batch
+     * together used to abandon the rest of the sweep the first time one future
+     * failed, which is how a phone ended up with a cache holding a sixth of the
+     * catalog and a globe still full of dead clusters.
+     *
+     * [probeUrl] is injectable so the batching and the blocked-network rules can
+     * be tested without a network.
      */
-    fun sweep(candidates: Map<String, String>): Set<String> {
+    internal fun sweep(
+        candidates: Map<String, String>,
+        onProgress: () -> Unit = {},
+        probeUrl: (String) -> ProbeResult = { probe(it) },
+    ): SweepReport {
         ensureLoaded()
         val now = System.currentTimeMillis()
         val due = candidates.entries
             .filter { (id, _) -> verdicts[id]?.let { now - it.atMs > TTL_MS } ?: true }
             .take(MAX_PER_SWEEP)
-        if (due.isEmpty()) return prunable
+        if (due.isEmpty()) return SweepReport(0, 0, prunable)
 
-        val results = ConcurrentHashMap<String, ProbeResult>()
         val pool = Executors.newFixedThreadPool(THREADS)
+        var probed = 0
+        var live = 0
+        var cards = 0
         try {
-            due.map { (id, url) ->
-                pool.submit {
-                    results[id] = probe(url)
+            for (batch in due.chunked(PROBE_BATCH)) {
+                val results = ConcurrentHashMap<String, ProbeResult>()
+                val futures = batch.map { (id, url) ->
+                    pool.submit {
+                        results[id] = probeUrl(url)
+                    }
                 }
-            }.forEach { it.get() }
+                for (future in futures) runCatching { future.get() }
+                live += results.count { it.value == ProbeResult.LIVE }
+                cards += results.count { it.value == ProbeResult.BLANK }
+                probed += results.size
+                applyResults(results, System.currentTimeMillis())
+                save()
+                runCatching { onProgress() }
+            }
         } catch (t: Throwable) {
-            Log.w(TAG, "probe sweep stopped: ${t.message}")
+            Log.w(TAG, "probe sweep stopped after $probed: ${t.message}")
         } finally {
             pool.shutdownNow()
             runCatching { pool.awaitTermination(1, TimeUnit.SECONDS) }
         }
-        applyResults(results, now)
-        save()
         Log.i(
             TAG,
-            "probed ${results.size} (" +
-                "${results.count { it.value == ProbeResult.LIVE }} live, " +
-                "${results.count { it.value == ProbeResult.BLANK }} cards), " +
+            "probed $probed of ${due.size} ($live live, $cards cards), " +
                 "hidden=${unreachable.size}, prunable=${prunable.size}",
         )
-        return prunable
+        return SweepReport(probed, due.size, prunable)
     }
 
     /**

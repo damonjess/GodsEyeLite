@@ -266,6 +266,61 @@ class CameraHealthTest {
         )
     }
 
+    // ── the sweep itself ─────────────────────────────────────────────────────
+
+    private fun candidates(count: Int) =
+        (1..count).associate { "insecam:$it" to "http://10.0.0.$it/" }
+
+    @Test
+    fun aSweepSavesAndPublishesAfterEveryBatch() {
+        val dir = tmp.newFolder()
+        val health = CameraHealth(dir)
+        var published = 0
+
+        val report = health.sweep(
+            candidates(250),
+            onProgress = {
+                published++
+                assertTrue(
+                    "each batch is on disk before the next one starts",
+                    File(dir, "camera_health_v2.json").exists(),
+                )
+            },
+            probeUrl = { ProbeResult.LIVE },
+        )
+
+        assertEquals(250, report.probed)
+        assertEquals("a finished sweep says it covered everything", 250, report.total)
+        assertEquals("250 cameras at 120 per batch", 3, published)
+        assertTrue(health.unreachable.isEmpty())
+    }
+
+    @Test
+    fun oneFailingProbeDoesNotAbandonTheSweep() {
+        val health = CameraHealth(tmp.newFolder())
+
+        val report = health.sweep(
+            candidates(250),
+            probeUrl = { url ->
+                if (url == "http://10.0.0.7/") error("this probe died")
+                ProbeResult.LIVE
+            },
+        )
+
+        assertEquals("the rest of the catalog is still checked", 249, report.probed)
+        assertFalse("and the camera that killed its probe is not condemned", health.isKnownDead("insecam:7"))
+    }
+
+    @Test
+    fun aSweepThatCoveredNothingReportsItselfAsUnfinished() {
+        val health = CameraHealth(tmp.newFolder())
+
+        val report = health.sweep(candidates(250), probeUrl = { error("all probes died") })
+
+        assertEquals(0, report.probed)
+        assertEquals("and the caller can tell it still has work left", 250, report.total)
+    }
+
     @Test
     fun anEmptyResultSetChangesNothing() {
         val health = CameraHealth(tmp.newFolder())
