@@ -186,6 +186,11 @@
       #satCard .sc-stats { display: flex; gap: 16px; margin-top: 10px; }
       #satCard .sc-stats b { display: block; font-size: 13px; }
       #satCard .sc-stats span { color: #9a9ab0; font-size: 8px; }
+      #satCard .sc-passes { margin-top: 9px; color: #cfe4ee; font-size: 9px;
+        line-height: 1.55; letter-spacing: 0.3px; }
+      #satCard .sc-passes b { display: block; color: #9a9ab0; font-size: 8px;
+        letter-spacing: 1px; margin-bottom: 3px; }
+      #satCard .sc-passes .sc-first { color: #35e0c8; font-weight: 700; }
       #satCard .sc-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 9px; }
       #satCard .sc-track {
         pointer-events: auto; background: rgba(17, 24, 32, 0.94); border: 1px solid #35e0c8;
@@ -211,12 +216,14 @@
         <div><b id="scPeriod"></b><span>PERIOD</span></div>
         <div><b id="scSwath"></b><span>SWATH</span></div>
       </div>
+      <div class="sc-passes" id="scPasses" hidden></div>
       <div class="sc-actions">
         <button class="sc-track on" id="scCone" type="button">CONE</button>
         <button class="sc-track" id="scTrack" type="button">ORBIT</button>
       </div>`;
     document.body.appendChild(card);
     state.ui.card = card;
+    state.ui.passes = document.getElementById('scPasses');
     document.getElementById('scClose').addEventListener('click', clearSelection);
     document.getElementById('scTrack').addEventListener('click', toggleOrbit);
     document.getElementById('scCone').addEventListener('click', toggleCone);
@@ -582,6 +589,157 @@
       if (orbitButton.textContent !== label) orbitButton.textContent = label;
       orbitButton.classList.toggle('on', orbiting);
     }
+    renderPasses(rec);
+  }
+
+  // ── Passes ────────────────────────────────────────────────────────────────
+
+  const PASS = {
+    minElevationDeg: 10,
+    windowMs: 36 * 60 * 60 * 1000,
+    // 60 s resolves the peak of a several-minute pass well enough for a label
+    // and keeps the whole 36 h sweep to about 2,000 propagations.
+    stepMs: 60_000,
+    max: 3,
+    refreshMs: 60_000,
+    // Recompute only when the observer moves about a degree (~100 km).
+    cell: 100,
+  };
+
+  /** The view centre, in the units satellite.js wants: radians and km. */
+  function observerGd() {
+    if (!state.viewer) return null;
+    const carto = state.viewer.camera.positionCartographic;
+    if (!carto || !Number.isFinite(carto.latitude)) return null;
+    return {
+      latitude: carto.latitude,
+      longitude: carto.longitude,
+      height: Math.max(0, carto.height) / 1000,
+    };
+  }
+
+  function lookAnglesAt(rec, date, observer) {
+    try {
+      const posVel = satellite.propagate(rec.satrec, date);
+      if (!posVel || !posVel.position || typeof posVel.position === 'boolean') {
+        return null;
+      }
+      const ecf = satellite.eciToEcf(posVel.position, satellite.gstime(date));
+      const look = satellite.ecfToLookAngles(observer, ecf);
+      if (!look || !Number.isFinite(look.elevation)) return null;
+      return {
+        elevation: (look.elevation * 180) / Math.PI,
+        azimuth: (look.azimuth * 180) / Math.PI,
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  /**
+   * Not live telemetry: this walks the current TLE forward and reports when the
+   * station would be above the horizon. Elements are a prediction, so a pass can
+   * drift by seconds to minutes from what actually happens.
+   */
+  function nextPasses(rec) {
+    const observer = observerGd();
+    if (!observer) return [];
+    const start = Date.now();
+    const out = [];
+    let current = null;
+    for (let t = 0; t <= PASS.windowMs; t += PASS.stepMs) {
+      const look = lookAnglesAt(rec, new Date(start + t), observer);
+      if (!look || look.elevation < PASS.minElevationDeg) {
+        if (current) {
+          current.endMs = Math.max(start + t - PASS.stepMs, current.peakMs);
+          out.push(current);
+          current = null;
+          if (out.length >= PASS.max) break;
+        }
+        continue;
+      }
+      if (!current) current = { startMs: start + t, peakMs: start + t, peak: look };
+      if (look.elevation > current.peak.elevation) {
+        current.peak = look;
+        current.peakMs = start + t;
+      }
+    }
+    if (current && out.length < PASS.max) {
+      current.endMs = start + PASS.windowMs;
+      out.push(current);
+    }
+    return out;
+  }
+
+  function compassPoint(deg) {
+    const points = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+    const norm = ((deg % 360) + 360) % 360;
+    return points[Math.round(norm / 45) % 8];
+  }
+
+  function passLine(pass) {
+    const clock = (ms) => new Date(ms).toTimeString().slice(0, 5);
+    const minutes = Math.round((pass.startMs - Date.now()) / 60_000);
+    const when =
+      minutes <= 0
+        ? 'NOW'
+        : minutes < 100
+          ? 'IN ' + minutes + ' MIN'
+          : 'IN ' + Math.round(minutes / 60) + ' H';
+    return (
+      when +
+      '  \u00b7  ' +
+      clock(pass.startMs) +
+      '\u2013' +
+      clock(pass.endMs) +
+      '  \u00b7  ' +
+      Math.round(pass.peak.elevation) +
+      '\u00b0 ' +
+      compassPoint(pass.peak.azimuth)
+    );
+  }
+
+  function renderPasses(rec) {
+    const box = state.ui.passes;
+    if (!box) return;
+    if (!rec || rec.category !== 'station') {
+      box.hidden = true;
+      box.textContent = '';
+      return;
+    }
+    const observer = observerGd();
+    if (!observer) {
+      box.hidden = true;
+      return;
+    }
+    const cell =
+      Math.round(observer.latitude * PASS.cell) +
+      ':' +
+      Math.round(observer.longitude * PASS.cell);
+    const stale = Date.now() - (rec.passAtMs || 0) > PASS.refreshMs;
+    if (rec.passCell !== cell || stale || !rec.passes) {
+      rec.passCell = cell;
+      rec.passAtMs = Date.now();
+      rec.passes = nextPasses(rec);
+    }
+
+    box.hidden = false;
+    box.textContent = '';
+    const label = document.createElement('b');
+    label.textContent = 'PASSES OVER THIS POINT \u00b7 LOCAL TIME';
+    box.appendChild(label);
+    if (!rec.passes.length) {
+      const none = document.createElement('div');
+      none.textContent = 'NONE ABOVE ' + PASS.minElevationDeg + '\u00b0 IN 36 H';
+      box.appendChild(none);
+      return;
+    }
+    rec.passes.forEach((pass, index) => {
+      const line = document.createElement('div');
+      if (index === 0) line.className = 'sc-first';
+      line.textContent = passLine(pass);
+      box.appendChild(line);
+    });
   }
 
   /** Draws one full orbital period from the TLE, in the satellite's colour. */

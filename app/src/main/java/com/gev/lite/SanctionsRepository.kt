@@ -109,6 +109,18 @@ class SanctionsRepository(private val cacheDir: File) {
         return "{}"
     }
 
+    /**
+     * Every indexed vessel IMO as a JSON array. The globe marks these hulls
+     * without a per-ship bridge call, which would be 800 round trips a refresh.
+     * Empty until the list has loaded, so the caller can retry.
+     */
+    fun imoArrayJson(): String {
+        val current = index ?: return ""
+        val array = JSONArray(current.imos.size)
+        for (imo in current.imos.keys) array.put(imo)
+        return array.toString()
+    }
+
     private fun describe(entry: Entry, field: String) = JSONObject()
         .put("hit", true)
         .put("field", field)

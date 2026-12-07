@@ -1400,6 +1400,19 @@ class MainActivity : Activity() {
             }
         }
 
+        /** Vessel IMOs on the SDN list, so the globe can ring those hulls. */
+        @JavascriptInterface
+        fun sanctionedImos(): String {
+            val repo = this@MainActivity.sanctions
+            if (!repo.ready) return ""
+            return try {
+                repo.imoArrayJson()
+            } catch (t: Throwable) {
+                Log.w(TAG, "sanctions index failed", t)
+                ""
+            }
+        }
+
         /**
          * OFAC cross-check for one tapped ship or aircraft. The index is built
          * once at startup; if it is not ready yet this loads it, then answers.

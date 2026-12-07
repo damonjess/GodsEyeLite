@@ -44,6 +44,9 @@
     modelMax: 10,
     modelStepMs: 1_000,
     wakeStepMs: 2_000,
+    // The SDN index is native and already parsed, so this is only a set lookup;
+    // a slow tick keeps it off the frame budget while pins stream in.
+    sdnStepMs: 5_000,
     modelScale: 1.0,
     modelMinPixels: 56,
     cargoModelUrl: 'ship_cargo.glb',
@@ -84,6 +87,12 @@
     filter: 'all',
     billboards: null,
     wakes: null,
+    halos: null,
+    // IMO numbers on the OFAC list, as strings. Empty until the native index
+    // answers, which is why the halo pass retries instead of caching a miss.
+    sanctioned: new Set(),
+    sanctionedLoaded: false,
+    lastSdnMs: 0,
     byMmsi: new Map(),
     selectedMmsi: null,
     details: new Map(),
@@ -396,6 +405,7 @@
       if (seen.has(mmsi)) continue;
       if (rec.bb) state.billboards.remove(rec.bb);
       if (rec.wake) state.wakes.remove(rec.wake);
+      if (rec.halo) state.halos.remove(rec.halo);
       state.byMmsi.delete(mmsi);
       if (state.selectedMmsi === mmsi) clearSelection();
     }
@@ -692,6 +702,84 @@
     }
   }
 
+  // ── Sanctions halos ────────────────────────────────────────────────────────
+
+  const HALO_COLOR = '#ff8a6a';
+  let haloImage = '';
+
+  /** A ring, not a tint: the hull icon keeps its own category colour. */
+  function sanctionedHaloImage() {
+    if (haloImage) return haloImage;
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const g = canvas.getContext('2d');
+    const centre = size / 2;
+    g.beginPath();
+    g.arc(centre, centre, 52, 0, Math.PI * 2);
+    g.strokeStyle = HALO_COLOR;
+    g.lineWidth = 7;
+    g.stroke();
+    g.beginPath();
+    g.arc(centre, centre, 40, 0, Math.PI * 2);
+    g.strokeStyle = 'rgba(255, 138, 106, 0.38)';
+    g.lineWidth = 4;
+    g.stroke();
+    haloImage = canvas.toDataURL('image/png');
+    return haloImage;
+  }
+
+  /**
+   * Pulls the SDN IMO list once. An empty answer means the native index is
+   * still loading, so `sanctionedLoaded` stays false and the next tick asks
+   * again rather than marking the whole globe clean for the session.
+   */
+  function applySanctionIndex() {
+    if (state.sanctionedLoaded) return;
+    const native = bridge();
+    if (!native || typeof native.sanctionedImos !== 'function') return;
+    try {
+      const raw = native.sanctionedImos();
+      if (!raw) return;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) return;
+      state.sanctioned = new Set(list.map(String));
+      state.sanctionedLoaded = true;
+      log('SDN: ' + state.sanctioned.size + ' sanctioned hulls indexed');
+    } catch (error) {
+      log('SDN index failed: ' + ((error && error.message) || error));
+    }
+  }
+
+  /**
+   * Adds or removes one ring per sanctioned hull. This is a set lookup against
+   * an index that is already in memory, so it never touches the network.
+   */
+  function refreshSanctionHalos() {
+    applySanctionIndex();
+    if (!state.halos || !state.sanctioned.size) return;
+    for (const rec of state.byMmsi.values()) {
+      const listed = !!rec.imo && state.sanctioned.has(String(rec.imo));
+      if (listed === !!rec.halo) continue;
+      if (!listed) {
+        state.halos.remove(rec.halo);
+        rec.halo = null;
+        continue;
+      }
+      rec.halo = state.halos.add({
+        image: sanctionedHaloImage(),
+        scale: 0.62,
+        verticalOrigin: Cesium.VerticalOrigin.CENTER,
+        horizontalOrigin: Cesium.HorizontalOrigin.CENTER,
+        position: rec.cart,
+        show: state.enabled && rec.visible && rec.inView !== false,
+        scaleByDistance: new Cesium.NearFarScalar(2e4, 0.85, 1.2e6, 0.4),
+        id: 'sdn:' + rec.mmsi,
+      });
+    }
+  }
+
   // ── Frame loop ─────────────────────────────────────────────────────────────
 
   /**
@@ -738,6 +826,7 @@
       }
       rec.inView = inView;
       rec.bb.show = state.enabled && rec.visible && inView && !rec.hasModel;
+      if (rec.halo) rec.halo.show = state.enabled && rec.visible && inView;
       if (rec.wake) {
         rec.wake.show =
           state.enabled && rec.visible && inView && rec.speedMs > CFG.wakeMinMs;
@@ -759,13 +848,22 @@
       state.lastWakeMs = now;
       rebuildWakes();
     }
+    if (now - state.lastSdnMs >= CFG.sdnStepMs) {
+      state.lastSdnMs = now;
+      refreshSanctionHalos();
+    }
 
     const cameraHeading = state.viewer.camera.heading;
     for (const rec of state.byMmsi.values()) {
-      // bb.show already accounts for the filter, the viewport cull and the
-      // 3D-model hand-off, so this loop only touches hulls that are drawn.
+      const haloOn = !!(rec.halo && rec.halo.show);
+      // bb.show accounts for the filter, the viewport cull and the 3D-model
+      // hand-off; the halo is independent of that hand-off, so it is the other
+      // reason a hull may still need its position moved this tick.
+      if (!rec.bb.show && !haloOn) continue;
+      const cart = rec.speedMs > 0.05 ? advance(rec, nowMs) : rec.cart;
+      if (rec.bb.show) rec.bb.position = cart;
+      if (haloOn) rec.halo.position = cart;
       if (!rec.bb.show) continue;
-      if (rec.speedMs > 0.05) rec.bb.position = advance(rec, nowMs);
       const rotation = cameraHeading - rec.courseDeg * DEG;
       if (rec.bbRotation !== rotation) {
         rec.bb.rotation = rotation;
@@ -1323,6 +1421,9 @@
 
     state.billboards = viewer.scene.primitives.add(new Cesium.BillboardCollection());
     state.wakes = viewer.scene.primitives.add(new Cesium.PolylineCollection());
+    // Separate collection: a halo must survive the hand-off to a 3D hull, and
+    // sharing the billboard collection would tie it to that hide/show logic.
+    state.halos = viewer.scene.primitives.add(new Cesium.BillboardCollection());
 
     injectUi();
     initModelPools();
