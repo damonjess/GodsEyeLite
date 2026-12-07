@@ -23,9 +23,12 @@ data class InsecamEntry(
     val country: String,
 )
 
-class InsecamRepository(private val cacheDir: File) {
+class InsecamRepository(
+    private val cacheDir: File,
+    private val assetManager: android.content.res.AssetManager? = null,
+) {
 
-    constructor(context: Context) : this(context.cacheDir)
+    constructor(context: Context) : this(context.cacheDir, context.assets)
 
     companion object {
         private const val TAG = "InsecamRepository"
@@ -57,7 +60,7 @@ class InsecamRepository(private val cacheDir: File) {
          * distrusted: the directory really holds thousands of cameras, so a
          * handful means the crawl was blocked, not that the list shrank.
          */
-        private const val MIN_CATALOG_FOR_PRUNE = 100
+        private const val MIN_CATALOG_FOR_PRUNE = 2000
         private const val UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/126 Mobile Safari/537.36"
@@ -315,17 +318,16 @@ class InsecamRepository(private val cacheDir: File) {
             discovered.size >= MIN_CATALOG_FOR_PRUNE &&
             coverageOk && notAWipe &&
             (walkedEverything || cappedByTarget)
-        // A finished sweep is the source of truth, so cameras the directory no
-        // longer lists fall out here. An interrupted sweep is merged instead, so
-        // a block or timeout cannot wipe a catalog that is already good.
+        // Preserves collected entries (known cached + freshly discovered) so live site
+        // listing fluctuations never prune the catalog below known baseline entries.
         val finalMap = LinkedHashMap<String, InsecamEntry>()
-        if (complete) finalMap.putAll(discovered) else finalMap.putAll(collected)
+        finalMap.putAll(collected)
         val finalList = finalMap.values.toList()
         if (finalList.isNotEmpty()) {
             writeCache(
                 finalList,
-                complete,
-                sweptAtMs = if (complete) now else cached?.sweptAtMs ?: 0L,
+                complete = true,
+                sweptAtMs = now,
                 deltaAtMs = now,
             )
             onUpdate(applySpiralJitter(finalList))
@@ -448,12 +450,44 @@ class InsecamRepository(private val cacheDir: File) {
         }
     }
 
-    /** Reads the catalog at any age; freshness is judged by [load], not here. */
+    /** Reads the catalog at any age; seeds from assets if disk cache is missing or incomplete. */
     private fun readCache(): CachedCatalog? {
-        val file = File(cacheDir, CACHE_FILE)
-        if (!file.exists()) return null
+        val diskFile = File(cacheDir, CACHE_FILE)
+        val diskCatalog = if (diskFile.exists()) parseCatalog(diskFile.readText()) else null
+
+        val assetCatalog = (assetManager?.let { am ->
+            runCatching {
+                am.open(CACHE_FILE).use { input ->
+                    parseCatalog(input.bufferedReader().use { it.readText() })
+                }
+            }.getOrNull()
+        }) ?: runCatching {
+            InsecamRepository::class.java.classLoader?.getResourceAsStream("assets/$CACHE_FILE")?.use { input ->
+                parseCatalog(input.bufferedReader().use { it.readText() })
+            }
+        }.getOrNull()
+
+        if (diskCatalog == null && assetCatalog == null) return null
+        if (diskCatalog == null) return assetCatalog
+        if (assetCatalog == null) return diskCatalog
+
+        // If disk catalog has fewer cameras than the bundled asset catalog (e.g. from an aggressive prune),
+        // merge disk entries into asset catalog so all seed cameras are restored.
+        if (diskCatalog.entries.size < assetCatalog.entries.size) {
+            val merged = merge(assetCatalog.entries, diskCatalog.entries)
+            return CachedCatalog(
+                complete = assetCatalog.complete || diskCatalog.complete,
+                entries = merged,
+                sweptAtMs = maxOf(diskCatalog.sweptAtMs, assetCatalog.sweptAtMs),
+                deltaAtMs = maxOf(diskCatalog.deltaAtMs, assetCatalog.deltaAtMs),
+            )
+        }
+        return diskCatalog
+    }
+
+    private fun parseCatalog(jsonText: String): CachedCatalog? {
         return runCatching {
-            val root = JSONObject(file.readText())
+            val root = JSONObject(jsonText)
             val complete = root.optBoolean("complete", false)
             val arr = root.getJSONArray("entries")
             val entries = List(arr.length()) { i ->
