@@ -1853,6 +1853,10 @@ class MainActivity : Activity() {
         ServiceWatchService.appVisible = true
         registerWatchAlertReceiver()
         webView.onResume()
+        // Coming back from the background is where Android can hand the WebView
+        // a GPU surface that Cesium's context cannot draw into. The page checks
+        // for that and rebuilds itself; see checkRender() in app.js.
+        evaluate("window.GEVLite && GEVLite.checkRender && GEVLite.checkRender()")
         pushServiceWatchAlertsState()
         pushServiceWatchAlertHistory()
         opsWallController.onResume()

@@ -302,6 +302,17 @@
       return;
     }
 
+    // The WebView can run this page before its first layout, which hands
+    // Cesium a 0×0 canvas. A GL context created at that size comes back with
+    // no attachments, and from then on every clear and draw fails: the surface
+    // keeps whatever it last held — a flat orange field on the test phone —
+    // with only the pieces that drew before it broke. Wait for real pixels.
+    const host = document.getElementById('globe');
+    for (let waited = 0; waited < 5000; waited += 50) {
+      if (host && host.clientWidth > 0 && host.clientHeight > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
     try {
       state.viewer = new Cesium.Viewer('globe', {
         // A token-free default layer: we add imagery ourselves below.
@@ -324,6 +335,14 @@
     }
 
     const viewer = state.viewer;
+    // A surface that is torn down anyway (the app is backgrounded, or Android
+    // restarts the GPU process) cannot be repaired from here, and Cesium would
+    // keep drawing into a dead buffer: reload so the viewer is rebuilt.
+    viewer.scene.canvas.addEventListener('webglcontextlost', (event) => {
+      event.preventDefault();
+      log('webgl context lost — rebuilding the globe');
+      setTimeout(() => window.location.reload(), 100);
+    });
     viewer.scene.globe.enableLighting = false;
     viewer.scene.skyAtmosphere.show = true;
     // Cesium's ground-atmosphere pass writes gl_FragDepth, and on some Android
@@ -1384,6 +1403,45 @@
 
   }
 
+  /**
+   * True when the globe still has a drawing buffer to paint into.
+   *
+   * Android tears the WebView's GPU surface down while the app is in the
+   * background, and Cesium's context then comes back at zero size: every clear
+   * and draw fails with "framebuffer incomplete", and the canvas keeps whatever
+   * the surface last held — a flat orange field on the test phone, with only the
+   * pieces that drew before it broke. Nothing in the scene graph can repair
+   * that, so reload and let Cesium build a fresh context. One reload per break:
+   * a healthy check clears the guard, and a break that survives the reload
+   * stays put instead of turning into a reload loop.
+   */
+  function checkRender() {
+    const viewer = state.viewer;
+    const canvas = viewer && viewer.scene && viewer.scene.canvas;
+    if (!canvas) return true;
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return true;
+    if (!gl.isContextLost() && gl.drawingBufferWidth > 0 && gl.drawingBufferHeight > 0) {
+      try {
+        sessionStorage.removeItem('gevRenderReload');
+      } catch (error) {
+        /* no storage in this WebView: nothing to clear */
+      }
+      return true;
+    }
+    let alreadyReloaded = false;
+    try {
+      alreadyReloaded = sessionStorage.getItem('gevRenderReload') === '1';
+      sessionStorage.setItem('gevRenderReload', '1');
+    } catch (error) {
+      /* without storage one reload is still better than a frozen globe */
+    }
+    if (alreadyReloaded) return false;
+    log('globe surface was lost — rebuilding it');
+    setTimeout(() => window.location.reload(), 100);
+    return false;
+  }
+
   function fail(message) {
     const boot = document.getElementById('boot');
     if (boot) boot.textContent = message;
@@ -1954,6 +2012,13 @@
     },
     mapCenter() {
       return mapCenter();
+    },
+    /**
+     * Called by the host app when it comes back to the foreground, because
+     * that is where Android can hand Cesium a dead drawing buffer.
+     */
+    checkRender() {
+      return checkRender();
     },
     benchmarkHorizon(iterations) {
       const count = Math.max(1, Math.min(200, Number(iterations) || 30));
