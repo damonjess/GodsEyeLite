@@ -128,7 +128,9 @@ for r in rows:
     elif ch:
         kind, ref = "ch", ch
     elif m3:
-        kind, ref = "m3u8", m3
+        # The app plays YouTube embeds only; an m3u8 page would land in the
+        # still bucket, so keep it out of the kind so the count stays honest.
+        kind, ref = "", ""
     else:
         kind, ref = "", ""
 

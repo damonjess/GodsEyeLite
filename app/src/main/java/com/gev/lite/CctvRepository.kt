@@ -1097,6 +1097,9 @@ val CctvCamera.isLive: Boolean
  * Whether an ops-wall tile can play the camera. The wall uses ExoPlayer and the
  * MJPEG player only; a Webcamtaxi feed is a WebView embed in the main panel, so
  * its tiles would just show the still and displace a camera that does play.
+ * Skyline is the other side of that: it has no URL until its page is resolved,
+ * which the wall's own Skyline branch does, so it counts here.
  */
 val CctvCamera.playsInWall: Boolean
-    get() = !videoUrl.isNullOrBlank() && pack != "webcamtaxi"
+    get() = pack != "webcamtaxi" &&
+        (!videoUrl.isNullOrBlank() || (pack == "skyline" && !pageUrl.isNullOrBlank()))

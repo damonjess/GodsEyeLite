@@ -506,9 +506,10 @@ class MainActivity : Activity() {
                     lon = entry.lon,
                     imageUrl = entry.thumbUrl,
                     credit = webcamtaxi.credit(entry),
-                    // Marks the pin as live for the drawer and the globe; the
-                    // playable URL is resolved when the camera is opened, the
-                    // way Skyline resolves its token.
+                    // Marks the pin as live for the drawer and the globe. The
+                    // player URL is built from the entry when the camera is
+                    // opened (see showWebcamtaxi); the marker only says the
+                    // camera has one.
                     videoUrl = if (live) WEBCAMTAXI_LAZY else null,
                     region = entry.region,
                     category = "scenic",
