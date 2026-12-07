@@ -906,12 +906,14 @@
     // which field matched. Nothing is shown when the index has no entry.
     const sdn = sanctionsHit({ imo: rec.imo || 0, name: rec.name || '' });
     if (sdn) {
-      state.ui.badge.textContent = 'OFAC ' + (sdn.programs || 'SDN');
+      // The pill is narrow: keep the badge short and put the SDN name, which
+      // is what actually identifies the listing, on the id line.
+      state.ui.badge.textContent = 'OFAC SDN';
       state.ui.badge.style.color = '#ff8a6a';
       state.ui.badge.style.borderColor = '#ff8a6a88';
       state.ui.card.style.borderLeftColor = '#ff8a6a';
       state.ui.sub.textContent =
-        idBits.join(' \u00b7 ') + '  \u00b7  SANCTIONED: ' + sdn.name;
+        idBits.join(' \u00b7 ') + '  \u00b7  OFAC SDN: ' + sdn.name;
     }
 
     // Photo: credit sits on the image, so it can never push the card taller.
