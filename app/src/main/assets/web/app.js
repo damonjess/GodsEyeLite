@@ -1586,7 +1586,15 @@
         live: count.liveMatching || 0,
         still: count.stillMatching || 0,
         matching: count.matching || 0,
-        hidden: (count.hidden || 0) + (state.packHidden.get(pack.key) || 0),
+        // The HIDDEN figure is world-wide while live/still/matching are scoped
+        // to the region tab, so under a region it would claim those cameras
+        // were held back inside that region. Only the world view states it.
+        // max() rather than a sum: the camera the player found unplayable is
+        // also a probe failure, and both sides count it.
+        hidden:
+          state.region === 'world'
+            ? Math.max(count.hidden || 0, state.packHidden.get(pack.key) || 0)
+            : 0,
         on: !state.hidden.has(pack.key),
         color: colorFor(pack.key),
       };

@@ -483,6 +483,10 @@ class MainActivity : Activity() {
     private fun probeInsecamHealth(entries: List<InsecamEntry>) {
         if (entries.isEmpty() || io.isShutdown) return
         insecamEntries = entries
+        // The cached verdicts are already on disk, so the drawer can say how
+        // many cameras are held back from the first moments of the launch
+        // rather than minutes later, when the sweep finishes.
+        pushCameraHealth()
         if (!healthProbing.compareAndSet(false, true)) {
             // A sweep is running over an earlier, shorter list. The catalog is
             // still streaming in, so remember that another pass is owed instead
