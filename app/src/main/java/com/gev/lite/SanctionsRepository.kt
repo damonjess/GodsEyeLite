@@ -116,7 +116,11 @@ class SanctionsRepository(private val cacheDir: File) {
      */
     fun imoArrayJson(): String {
         val current = index ?: return ""
-        val array = JSONArray(current.imos.size)
+        // Both JSONArray(int) and JSONArray(String) overloads misbehave here:
+        // the int binds to JSONArray(Object) ("Not a primitive array") and the
+        // String one parses its argument as JSON text. Use the no-arg form and
+        // let it grow; this list is ~1.5k entries.
+        val array = JSONArray()
         for (imo in current.imos.keys) array.put(imo)
         return array.toString()
     }

@@ -614,7 +614,11 @@
     return {
       latitude: carto.latitude,
       longitude: carto.longitude,
-      height: Math.max(0, carto.height) / 1000,
+      // Ground observer, deliberately NOT the camera altitude: the card says
+      // "passes over this point", and at globe scale the camera sits thousands
+      // of kilometres up, where every LEO station is below the local horizon
+      // and the block answered "none above 10°" at every normal zoom.
+      height: 0,
     };
   }
 
