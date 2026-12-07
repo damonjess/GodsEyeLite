@@ -152,6 +152,8 @@ class MainActivity : Activity() {
     /** Cameras waiting for the next 400 ms WebView batch. */
     private val cameraBatch = ArrayList<CctvCamera>()
     private var cameraFlushScheduled = false
+    /** Guards the drawer's manual refresh so two taps cannot run two sweeps. */
+    private val insecamRefreshing = java.util.concurrent.atomic.AtomicBoolean(false)
     private var selected: CctvCamera? = null
     private var globeReady = false
     private var pendingWatchAlertConfig: ServiceWatchConfig? = null
@@ -379,34 +381,74 @@ class MainActivity : Activity() {
             }
         }
         io.execute {
-            insecam.load { entries ->
-                if (entries.isEmpty()) return@load
-                val converted = entries.map { e ->
-                    val region = when (e.country.trim().uppercase(Locale.US)) {
-                        "US", "UNITED STATES", "CA", "CANADA", "MX", "MEXICO" -> "na"
-                        "JP", "JAPAN", "AU", "AUSTRALIA", "NZ", "NEW ZEALAND", "SG", "SINGAPORE", "HK", "HONG KONG", "KR", "TW" -> "apac"
-                        else -> "europe"
-                    }
-                    CctvCamera(
-                        id = e.id,
-                        pack = "insecam",
-                        name = e.name,
-                        lat = e.lat,
-                        lon = e.lon,
-                        imageUrl = "",           // keep blank so HTTPS WebView never blocks http:// thumbs
-                        credit = "Insecam (GeoIP approx.)",
-                        videoUrl = e.streamUrl,  // routed to MjpegStreamPlayer below
-                        region = region,
-                        category = "scenic",
-                    )
-                }
+            insecam.load { entries -> pushInsecamEntries(entries) }
+            // Each stage above streams its own pins; this single push at the end
+            // reconciles cameras whose name, stream or position changed.
+            main.post { if (!isFinishing) pushCameras() }
+        }
+    }
+
+    /**
+     * Streams one Insecam stage onto the globe.
+     *
+     * Only ids the globe has never seen are batched. Re-sending the whole
+     * camera list on every stage made the WebView throw away and rebuild every
+     * point primitive, which costs more the larger the catalog gets.
+     */
+    private fun pushInsecamEntries(entries: List<InsecamEntry>) {
+        if (entries.isEmpty()) return
+        val converted = entries.map { e ->
+            val region = when (e.country.trim().uppercase(Locale.US)) {
+                "US", "UNITED STATES", "CA", "CANADA", "MX", "MEXICO" -> "na"
+                "JP", "JAPAN", "AU", "AUSTRALIA", "NZ", "NEW ZEALAND", "SG", "SINGAPORE", "HK", "HONG KONG", "KR", "TW" -> "apac"
+                else -> "europe"
+            }
+            CctvCamera(
+                id = e.id,
+                pack = "insecam",
+                name = e.name,
+                lat = e.lat,
+                lon = e.lon,
+                imageUrl = "",           // keep blank so HTTPS WebView never blocks http:// thumbs
+                credit = "Insecam (GeoIP approx.)",
+                videoUrl = e.streamUrl,  // routed to MjpegStreamPlayer below
+                region = region,
+                category = "scenic",
+            )
+        }
+        main.post {
+            if (isFinishing) return@post
+            val fresh = ArrayList<CctvCamera>()
+            for (camera in converted) {
+                if (cameras.put(camera.id, camera) == null) fresh.add(camera)
+            }
+            status.text = buildStatusLine(cameras.values.toList())
+            if (fresh.isEmpty()) return@post
+            cameraBatch.addAll(fresh)
+            scheduleCameraFlush()
+        }
+    }
+
+    /**
+     * Manual refresh from the camera drawer. Insecam polls `/en/bynew/` first,
+     * so newly added cameras land within seconds, then runs the full sweep.
+     */
+    private fun refreshInsecamCatalog() {
+        if (io.isShutdown || !insecamRefreshing.compareAndSet(false, true)) return
+        status.text = "Refreshing Insecam cameras..."
+        io.execute {
+            try {
+                insecam.load(forceRefresh = true) { entries -> pushInsecamEntries(entries) }
                 main.post {
-                    if (isFinishing) return@post
-                    for (cam in converted) cameras[cam.id] = cam
-                    status.text = buildStatusLine(cameras.values.toList())
-                    pushPacks()
-                    pushCameras()
+                    if (!isFinishing) {
+                        pushCameras()
+                        status.text = buildStatusLine(cameras.values.toList())
+                    }
                 }
+            } catch (t: Throwable) {
+                Log.w(TAG, "insecam refresh failed", t)
+            } finally {
+                insecamRefreshing.set(false)
             }
         }
     }
@@ -1289,6 +1331,12 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun openOpsWall(cameraIdsJson: String) {
             main.post { this@MainActivity.openOpsWallFromJson(cameraIdsJson) }
+        }
+
+        /** Camera drawer's Insecam refresh action. */
+        @JavascriptInterface
+        fun refreshCameras() {
+            main.post { this@MainActivity.refreshInsecamCatalog() }
         }
 
         @JavascriptInterface

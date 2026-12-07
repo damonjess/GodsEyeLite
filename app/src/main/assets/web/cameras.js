@@ -317,6 +317,16 @@
     fly.dataset.action = 'fly';
     fly.textContent = 'FLY ↗';
     actions.appendChild(fly);
+    // Insecam is the only pack that discovers cameras at runtime, so only it
+    // gets a manual refresh.
+    if (pack.key === 'insecam') {
+      const refresh = document.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'cam-mini';
+      refresh.dataset.action = 'refresh';
+      refresh.textContent = 'REFRESH';
+      actions.appendChild(refresh);
+    }
     sub.appendChild(actions);
     row.appendChild(sub);
     return row;
@@ -406,6 +416,13 @@
     } else if (action === 'fly') {
       api().flyToPack(key);
       setOpen(false);
+      return;
+    } else if (action === 'refresh') {
+      if (!api().refreshCameras || !api().refreshCameras()) {
+        el.hint.textContent = 'REFRESH UNAVAILABLE';
+        return;
+      }
+      el.hint.textContent = 'REFRESHING CAMS';
       return;
     }
     queueRender();

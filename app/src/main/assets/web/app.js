@@ -1707,6 +1707,13 @@
     openOpsWall(payload) {
       return sendOpsWallToNative(payload);
     },
+    /** Camera drawer's manual catalogue refresh; native runs the sweep. */
+    refreshCameras() {
+      const native = bridge();
+      if (!native || typeof native.refreshCameras !== 'function') return false;
+      native.refreshCameras();
+      return true;
+    },
     openCamera(id) {
       return openCameraAndFly(id);
     },
