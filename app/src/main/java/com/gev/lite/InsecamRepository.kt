@@ -61,6 +61,18 @@ class InsecamRepository(
          * handful means the crawl was blocked, not that the list shrank.
          */
         private const val MIN_CATALOG_FOR_PRUNE = 2000
+        /**
+         * Furthest a shared-coordinate pin is ever moved from the source's own
+         * point: 0.009° is a kilometre of latitude, and less of longitude away
+         * from the equator.
+         */
+        private const val MAX_JITTER_DEGREES = 0.009
+        /**
+         * How long a camera the probe deleted stays deleted. The seed asset and
+         * the directory both still carry it, so the blocklist is what keeps it
+         * off the globe until a probe can reach it again.
+         */
+        private const val PRUNE_BLOCK_MS = 7 * 24 * 60 * 60 * 1000L
         private const val UA =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) " +
                 "Chrome/126 Mobile Safari/537.36"
@@ -116,12 +128,21 @@ class InsecamRepository(
     )
 
     private data class CountrySlot(val code: String, val maxPages: Int, val count: Int = 0)
-    private data class CachedCatalog(
+    internal data class CachedCatalog(
         val complete: Boolean,
         val entries: List<InsecamEntry>,
         val sweptAtMs: Long,
         val deltaAtMs: Long,
+        val blocked: Map<String, Long> = emptyMap(),
     )
+
+    /**
+     * Ids the health probe has deleted, with the time their block expires.
+     * Persisted in the catalog because [readCache] merges the bundled seed asset
+     * back in whenever the disk copy is smaller — which is exactly the state a
+     * prune leaves behind.
+     */
+    private val blockedUntil = HashMap<String, Long>()
 
     /**
      * Loads worldwide Insecam entries in three stages:
@@ -359,6 +380,37 @@ class InsecamRepository(
         }
     }
 
+    /**
+     * Drops cameras the reachability probe found dead.
+     *
+     * Hiding them for one session is not enough: the directory keeps listing
+     * them, so the next launch would push the same dead pins back onto the globe
+     * and the layer would look broken again. They are removed from the catalog
+     * itself instead, which survives restarts. The completeness fields are left
+     * alone — the sweep did finish, only its weakest entries were dropped.
+     *
+     * Synchronised against [writeCache]: the health sweep and a catalog load can
+     * both be writing this file from the IO pool, and a torn write would cost
+     * the whole catalog.
+     *
+     * @return how many entries were removed.
+     */
+    @Synchronized
+    fun retain(dead: Set<String>): Int {
+        if (dead.isEmpty()) return 0
+        val cached = readCache() ?: return 0
+        val nowMs = System.currentTimeMillis()
+        val kept = cached.entries.filterNot { it.id in dead }
+        val removed = cached.entries.size - kept.size
+        // Remember them even when the catalog had already lost them: the seed
+        // asset and the next crawl both still carry them, and readCache merges
+        // the seed back in whenever the disk copy is the smaller of the two.
+        dead.forEach { blockedUntil[it] = nowMs + PRUNE_BLOCK_MS }
+        writeCache(kept, cached.complete, cached.sweptAtMs, cached.deltaAtMs)
+        if (removed > 0) Log.i(TAG, "pruned $removed dead cameras, ${kept.size} remain")
+        return removed
+    }
+
     /** Union by id; a fresh parse of a known camera replaces the cached copy. */
     private fun merge(existing: List<InsecamEntry>, fresh: List<InsecamEntry>): List<InsecamEntry> {
         val byId = LinkedHashMap<String, InsecamEntry>(existing.size + fresh.size)
@@ -431,17 +483,33 @@ class InsecamRepository(
      * only on the way out to the globe: the cache keeps the raw coordinates, so
      * repeated loads cannot keep drifting the same pin.
      */
-    private fun applySpiralJitter(entries: List<InsecamEntry>): List<InsecamEntry> {
-        val buckets = HashMap<String, Int>()
+    internal fun applySpiralJitter(entries: List<InsecamEntry>): List<InsecamEntry> {
+        fun bucket(e: InsecamEntry) = "${(e.lat * 10_000).toLong()}:${(e.lon * 10_000).toLong()}"
+
+        // The bucket's size is needed up front: a spiral whose radius depends
+        // only on the camera's index piles everything past the fourth onto the
+        // cap and turns a stack into a dense ring.
+        val totals = HashMap<String, Int>()
+        for (e in entries) {
+            val key = bucket(e)
+            totals[key] = (totals[key] ?: 0) + 1
+        }
+        val seen = HashMap<String, Int>()
         return entries.map { e ->
-            val key = "${(e.lat * 100).toInt()}:${(e.lon * 100).toInt()}"
-            val idx = buckets.getOrDefault(key, 0)
-            buckets[key] = idx + 1
-            if (idx == 0) {
+            val key = bucket(e)
+            val idx = seen.getOrDefault(key, 0)
+            seen[key] = idx + 1
+            val count = totals[key] ?: 1
+            if (idx == 0 || count <= 1) {
                 e
             } else {
+                // Vogel spiral inside the disc: radius rises with the square root
+                // of the camera's share of the stack, so seven cameras land at
+                // seven different distances instead of on one rim. The divisor
+                // has a floor, so three cameras huddle a few hundred metres
+                // apart while a hundred still fill the kilometre.
                 val angle = idx * 2.3999632
-                val radius = 0.005 * sqrt(idx.toDouble())
+                val radius = MAX_JITTER_DEGREES * sqrt(idx.toDouble() / maxOf(count, 12))
                 e.copy(
                     lat = (e.lat + radius * sin(angle)).coerceIn(-85.0, 85.0),
                     lon = (e.lon + radius * cos(angle)).coerceIn(-180.0, 180.0),
@@ -450,8 +518,12 @@ class InsecamRepository(
         }
     }
 
-    /** Reads the catalog at any age; seeds from assets if disk cache is missing or incomplete. */
-    private fun readCache(): CachedCatalog? {
+    /**
+     * Reads the catalog at any age, seeding from the bundled asset when the disk
+     * copy is missing or smaller. Freshness is judged by [load], not here.
+     */
+    @Synchronized
+    internal fun readCache(): CachedCatalog? {
         val diskFile = File(cacheDir, CACHE_FILE)
         val diskCatalog = if (diskFile.exists()) parseCatalog(diskFile.readText()) else null
 
@@ -467,22 +539,30 @@ class InsecamRepository(
             }
         }.getOrNull()
 
-        if (diskCatalog == null && assetCatalog == null) return null
-        if (diskCatalog == null) return assetCatalog
-        if (assetCatalog == null) return diskCatalog
-
-        // If disk catalog has fewer cameras than the bundled asset catalog (e.g. from an aggressive prune),
-        // merge disk entries into asset catalog so all seed cameras are restored.
-        if (diskCatalog.entries.size < assetCatalog.entries.size) {
-            val merged = merge(assetCatalog.entries, diskCatalog.entries)
-            return CachedCatalog(
+        val result = when {
+            diskCatalog == null && assetCatalog == null -> return null
+            diskCatalog == null -> assetCatalog!!
+            assetCatalog == null -> diskCatalog
+            // If disk catalog has fewer cameras than the bundled asset catalog (e.g. from an aggressive prune),
+            // merge disk entries into asset catalog so all seed cameras are restored.
+            diskCatalog.entries.size < assetCatalog.entries.size -> CachedCatalog(
                 complete = assetCatalog.complete || diskCatalog.complete,
-                entries = merged,
+                entries = merge(assetCatalog.entries, diskCatalog.entries),
                 sweptAtMs = maxOf(diskCatalog.sweptAtMs, assetCatalog.sweptAtMs),
                 deltaAtMs = maxOf(diskCatalog.deltaAtMs, assetCatalog.deltaAtMs),
+                blocked = diskCatalog.blocked + assetCatalog.blocked,
             )
+            else -> diskCatalog
         }
-        return diskCatalog
+
+        // That merge is exactly what would undo a prune: the disk copy is smaller
+        // because the probe deleted cameras, and the seed asset still lists every
+        // one of them. The blocklist outranks both.
+        blockedUntil.putAll(result.blocked)
+        val nowMs = System.currentTimeMillis()
+        blockedUntil.entries.removeAll { it.value <= nowMs }
+        if (blockedUntil.isEmpty()) return result
+        return result.copy(entries = result.entries.filterNot { it.id in blockedUntil })
     }
 
     private fun parseCatalog(jsonText: String): CachedCatalog? {
@@ -501,15 +581,26 @@ class InsecamRepository(
                     country = o.optString("country", ""),
                 )
             }
+            val blockedJson = root.optJSONObject("blocked")
+            val blocked = HashMap<String, Long>()
+            if (blockedJson != null) {
+                val keys = blockedJson.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    blocked[key] = blockedJson.optLong(key, 0L)
+                }
+            }
             CachedCatalog(
                 complete = complete,
                 entries = entries,
                 sweptAtMs = root.optLong("sweptAt", 0L),
                 deltaAtMs = root.optLong("deltaAt", 0L),
+                blocked = blocked,
             )
         }.getOrNull()
     }
 
+    @Synchronized
     private fun writeCache(
         entries: List<InsecamEntry>,
         complete: Boolean,
@@ -517,8 +608,13 @@ class InsecamRepository(
         deltaAtMs: Long,
     ) {
         runCatching {
+            val nowMs = System.currentTimeMillis()
             val arr = JSONArray()
             for (e in entries) {
+                // A crawl in flight still carries the entries the health sweep has
+                // already deleted; dropping them here is what makes a prune stick.
+                val blockedUntilMs = blockedUntil[e.id]
+                if (blockedUntilMs != null && blockedUntilMs > nowMs) continue
                 arr.put(
                     JSONObject()
                         .put("id", e.id)
@@ -529,10 +625,15 @@ class InsecamRepository(
                         .put("country", e.country),
                 )
             }
+            val blockedJson = JSONObject()
+            for ((id, until) in blockedUntil) {
+                if (until > nowMs) blockedJson.put(id, until)
+            }
             val payload = JSONObject()
                 .put("complete", complete)
                 .put("sweptAt", sweptAtMs)
                 .put("deltaAt", deltaAtMs)
+                .put("blocked", blockedJson)
                 .put("entries", arr)
             File(cacheDir, CACHE_FILE).writeText(payload.toString())
         }.onFailure { Log.w(TAG, "cache write failed: ${it.message}") }

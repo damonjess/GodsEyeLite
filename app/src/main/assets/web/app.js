@@ -156,6 +156,8 @@
     chase: { active: false, id: null, target: null, listener: null, pointer: null },
     ionToken: '',
     tokenApplied: false,
+    /** Ids whose stream refused the native reachability probe. */
+    deadCams: new Set(),
   };
 
   // ── Android bridge ─────────────────────────────────────────────────────────
@@ -252,6 +254,9 @@
    */
   function cameraMatches(camera) {
     if (!state.camerasOn) return false;
+    // A camera the probe could not reach is not offered: tapping it could only
+    // ever show OFFLINE. The drawer's count line still reports the totals.
+    if (state.deadCams.has(camera.id)) return false;
     if (state.hidden.has(camera.pack)) return false;
     if (!isFinite(camera.lat) || !isFinite(camera.lon)) return false;
     if (state.region !== 'world' && state.region !== 'near') {
@@ -544,8 +549,11 @@
         ? new Cesium.NearFarScalar(150_000, 1.0, 12_000_000, 0.72)
         : new Cesium.NearFarScalar(150_000, 1.0, 9_000_000, 0.42),
       color: pointColor,
+      // Insecam used to get a white outline, which made every dense IP-cam
+      // cluster read as a separate white mass once the pins shrank. Same dark
+      // shade as the rest keeps the layer legible and visually one family.
       outlineColor: isInsecam
-        ? Cesium.Color.WHITE
+        ? new Cesium.Color(0.48, 0.08, 0.25, 1.0)
         : new Cesium.Color(
             pointColor.red * 0.32,
             pointColor.green * 0.32,
@@ -684,9 +692,14 @@
         };
         counts.set(key, count);
       }
-      count.total++;
-      if (camera.videoUrl) count.live++;
-      else count.still++;
+      // A camera the probe found unreachable is off the globe, so it must not
+      // inflate the drawer's totals: the count has to match the pins.
+      const offline = state.deadCams.has(camera.id);
+      if (!offline) {
+        count.total++;
+        if (camera.videoUrl) count.live++;
+        else count.still++;
+      }
       const match = cameraMatches(camera);
       if (match) {
         shown++;
@@ -936,6 +949,10 @@
     const candidates = [];
     for (const camera of state.cameras) {
       if (!cameraMatches(camera)) continue;
+      // A card with no still can only show an empty black frame. Insecam ships
+      // no image URL (its streams are plain http, which the https page blocks),
+      // so those cameras are a pin only rather than a broken-looking card.
+      if (!camera.imageUrl) continue;
       const position = state.positions.get(camera.id);
       if (!position) continue;
 
@@ -1462,7 +1479,9 @@
       if (count.total > 0) activePacks++;
     }
     return {
-      total: state.cameras.length,
+      // Counted from the cameras that are actually placeable rather than by
+      // subtracting a set that also holds ids pruned before they were ever sent.
+      total: state.cameras.filter((camera) => !state.deadCams.has(camera.id)).length,
       shown: state.matchCount,
       visiblePins: state.visibleCount,
       live,
@@ -1647,6 +1666,15 @@
   // ── API used by Kotlin ─────────────────────────────────────────────────────
 
   window.GEVLite = {
+    /**
+     * Ids the native reachability sweep could not open. They drop off the globe
+     * so a pin never advertises a stream that refuses to load.
+     */
+    setCameraHealth(ids) {
+      state.deadCams = new Set(Array.isArray(ids) ? ids.map(String) : []);
+      applyFilters();
+      return state.deadCams.size;
+    },
     setIonToken(token) {
       applyIonToken(token);
     },
@@ -1876,8 +1904,13 @@
         filterMs: state.lastFilterMs,
         favorites: state.favorites.size,
         satellitesOn: state.satellitesOn,
-        liveCameras: state.cameras.filter((camera) => !!camera.videoUrl).length,
-        stillCameras: state.cameras.filter((camera) => !camera.videoUrl).length,
+        offlineCameras: state.deadCams.size,
+        liveCameras: state.cameras.filter(
+          (camera) => !!camera.videoUrl && !state.deadCams.has(camera.id),
+        ).length,
+        stillCameras: state.cameras.filter(
+          (camera) => !camera.videoUrl && !state.deadCams.has(camera.id),
+        ).length,
         tokenApplied: state.tokenApplied,
         // Imagery diagnostics: a layer that exists but is not attached to the
         // globe is the difference between "tiles load" and "the globe shows them".

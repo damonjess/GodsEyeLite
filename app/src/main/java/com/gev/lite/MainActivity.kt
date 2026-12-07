@@ -170,6 +170,8 @@ class MainActivity : Activity() {
     private val opentopia by lazy { OpentopiaRepository(this) }
     private val sanctions by lazy { SanctionsRepository(this) }
     private val sanctionsLoading = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val cameraHealth by lazy { CameraHealth(this) }
+    private val healthProbing = java.util.concurrent.atomic.AtomicBoolean(false)
     private var mjpegPlayer: MjpegStreamPlayer? = null
     private var stillRefresh: Runnable? = null
     private var skylineStarted = false
@@ -269,6 +271,10 @@ class MainActivity : Activity() {
                 pushToken()
                 pushPacks()
                 if (cameras.isNotEmpty()) pushCameras()
+                // A reload builds a fresh page with an empty dead set, so the
+                // cameras the probe has taken off the globe would all come back
+                // until the next sweep. Re-send them with the rest of the state.
+                pushCameraHealth()
             }
         }
 
@@ -418,7 +424,12 @@ class MainActivity : Activity() {
      */
     private fun pushInsecamEntries(entries: List<InsecamEntry>) {
         if (entries.isEmpty()) return
-        val converted = entries.map { e ->
+        // A camera the probe found dead stays off the globe even when the
+        // directory lists it again: the verdict is cached for half a day, so an
+        // interrupted prune cannot put a broken pin back on the next launch.
+        val live = entries.filterNot { cameraHealth.isKnownDead(it.id) }
+        if (live.isEmpty()) return
+        val converted = live.map { e ->
             val region = when (e.country.trim().uppercase(Locale.US)) {
                 "US", "UNITED STATES", "CA", "CANADA", "MX", "MEXICO" -> "na"
                 "JP", "JAPAN", "AU", "AUSTRALIA", "NZ", "NEW ZEALAND", "SG", "SINGAPORE", "HK", "HONG KONG", "KR", "TW" -> "apac"
@@ -438,6 +449,52 @@ class MainActivity : Activity() {
             )
         }
         pushCameraList(converted)
+        probeInsecamHealth(entries)
+    }
+
+    /**
+     * Checks whether the Insecam streams actually answer, then hides the ones
+     * that do not. A large share of that directory is offline — in a sample of
+     * 26 distinct hosts, 19 refused the connection — and a pin that can only
+     * open onto "OFFLINE" is worse than no pin. Probes are cached for half a
+     * day, so the cost is paid once.
+     */
+    private fun probeInsecamHealth(entries: List<InsecamEntry>) {
+        if (entries.isEmpty() || io.isShutdown) return
+        if (!healthProbing.compareAndSet(false, true)) return
+        io.execute {
+            try {
+                // sweep() hands back only cameras that failed twice running; a
+                // single failure is hidden from the globe but left in the
+                // catalog, so one bad afternoon cannot erase a working layer.
+                val pruned = cameraHealth.sweep(entries.associate { it.id to it.streamUrl })
+                val hidden = cameraHealth.unreachable
+                // Hiding them is not enough: the directory keeps listing cameras
+                // that have gone away, so without this the same dead pins come
+                // back on every launch and the layer always looks half broken.
+                if (pruned.isNotEmpty()) insecam.retain(pruned)
+                if (hidden.isNotEmpty()) {
+                    // Drop them from the Kotlin-side list too, so the header's
+                    // camera count matches what the globe is actually showing.
+                    main.post {
+                        if (isFinishing) return@post
+                        hidden.forEach { cameras.remove(it) }
+                        status.text = buildStatusLine(cameras.values.toList())
+                    }
+                }
+                pushCameraHealth()
+            } catch (t: Throwable) {
+                Log.w(TAG, "camera health sweep failed", t)
+            } finally {
+                healthProbing.set(false)
+            }
+        }
+    }
+
+    /** Sends the ids the probe found unreachable to the globe. */
+    private fun pushCameraHealth() {
+        val json = JSONArray().apply { cameraHealth.unreachable.forEach { put(it) } }
+        evaluate("window.GEVLite && GEVLite.setCameraHealth($json)")
     }
 
     /**
