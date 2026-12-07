@@ -1082,3 +1082,21 @@ class CctvRepository(private val userAgent: String = "gods-eye-lite/0.1 (Android
         }
     }
 }
+
+/**
+ * True when a camera is expected to show a feed rather than only a picture.
+ *
+ * A page URL used to imply a stream. Webcamtaxi is the first pack where it does
+ * not: the directory lists cameras whose page carries no player at all, and
+ * those are pinned with their thumbnail and counted as stills.
+ */
+val CctvCamera.isLive: Boolean
+    get() = !videoUrl.isNullOrBlank() || (pageUrl != null && pack != "webcamtaxi")
+
+/**
+ * Whether an ops-wall tile can play the camera. The wall uses ExoPlayer and the
+ * MJPEG player only; a Webcamtaxi feed is a WebView embed in the main panel, so
+ * its tiles would just show the still and displace a camera that does play.
+ */
+val CctvCamera.playsInWall: Boolean
+    get() = !videoUrl.isNullOrBlank() && pack != "webcamtaxi"

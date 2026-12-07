@@ -164,9 +164,7 @@ internal class OpsWallController(
             }
             // If the current view had fewer than four cameras, prefer feeds
             // that actually publish video before filling with any still.
-            for (camera in cameras.values.filter {
-                !it.videoUrl.isNullOrBlank() || it.pageUrl != null
-            }.shuffled()) {
+            for (camera in cameras.values.filter { it.playsInWall }.shuffled()) {
                 if (chosen.size >= 4) break
                 if (!chosen.contains(camera.id)) chosen.add(camera.id)
             }

@@ -256,9 +256,7 @@ class MainActivity : Activity() {
         // The player page is served from the app's own origin, the same one the
         // globe runs on: an embed loaded as the top-level document is rejected
         // by YouTube, and inside this page it gets the referrer it wants.
-        val playerLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
+        val playerLoader = bundledAssetLoader()
         frameWeb.webViewClient = object : WebViewClientCompat() {
             override fun shouldInterceptRequest(
                 view: WebView,
@@ -298,6 +296,12 @@ class MainActivity : Activity() {
         loadCameras()
     }
 
+    /** Serves the bundled assets on the app's own origin, for both WebViews. */
+    private fun bundledAssetLoader(): WebViewAssetLoader =
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
     private fun setUpWebView() {
         webView = findViewById(R.id.webView)
         with(webView.settings) {
@@ -310,9 +314,7 @@ class MainActivity : Activity() {
         }
         webView.setBackgroundColor(0xFF07070B.toInt())
 
-        val assetLoader = WebViewAssetLoader.Builder()
-            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
-            .build()
+        val assetLoader = bundledAssetLoader()
 
         webView.webViewClient = object : WebViewClientCompat() {
             override fun shouldInterceptRequest(
@@ -789,7 +791,7 @@ class MainActivity : Activity() {
     private fun buildStatusLine(loaded: Collection<CctvCamera>): String {
         if (loaded.isEmpty()) return "No cameras reachable — check your connection"
         val packs = loaded.groupingBy { it.pack }.eachCount().size
-        val live = loaded.count { !it.videoUrl.isNullOrBlank() || it.pageUrl != null }
+        val live = loaded.count { it.isLive }
         return "${compactCount(loaded.size)} cams · ${compactCount(packs)} packs · ${compactCount(live)} live"
     }
 
@@ -1258,7 +1260,7 @@ class MainActivity : Activity() {
     private fun fallbackOpsWallPayload(mode: String, currentId: String?): OpsWallPayload {
         val all = cameras.values.toList()
         val preferred = all.filter {
-            !it.videoUrl.isNullOrBlank() || it.pageUrl != null
+            it.playsInWall
         }.ifEmpty { all }
         val current = currentId?.let { cameras[it] }
         val ordered = when (mode) {
@@ -1360,11 +1362,12 @@ class MainActivity : Activity() {
     /**
      * Opens a Webcamtaxi camera.
      *
-     * The directory embeds a YouTube live stream, and ExoPlayer cannot play a
-     * YouTube embed — but it plays HLS, and a live video's watch page publishes
-     * its HLS manifest. Resolving it takes a round trip, so the thumbnail
-     * stands in as the poster while it happens; a camera that is not
-     * broadcasting right now says so instead of sitting on a loading line.
+     * The directory plays its cameras through a YouTube embed, which ExoPlayer
+     * cannot drive and whose segments googlevideo refuses outside the player, so
+     * the embed runs in the panel's WebView (see player.html for the wrapper
+     * that gives it the referrer it insists on). A camera with no player, or a
+     * page with no stream at all, is shown as the directory's picture and the
+     * credit line says so.
      */
     private fun showWebcamtaxi(camera: CctvCamera) {
         val embed = webcamtaxiById[camera.id]?.let { webcamtaxi.embedUrl(it) }
@@ -1397,7 +1400,6 @@ class MainActivity : Activity() {
             "https://appassets.androidplatform.net/assets/player.html?src=" +
                 android.net.Uri.encode(embed)
         )
-        Log.i(TAG, "webcamtaxi player: ${camera.id}")
     }
 
     /** Stops the embedded player; leaving it loaded would keep decoding. */
@@ -2083,7 +2085,14 @@ class MainActivity : Activity() {
         pushServiceWatchAlertHistory()
         opsWallController.onResume()
         if (cameraPanel.visibility == View.VISIBLE) {
-            selected?.let { camera -> showCameraMedia(camera) }
+            selected?.let { camera ->
+                // An embed survives a trip to the background (frameWeb.onResume
+                // above already resumed it); reloading would restart the stream
+                // and lose seconds of it to a black frame.
+                val embedSurvived = camera.pack == "webcamtaxi" &&
+                    frameWeb.visibility == View.VISIBLE
+                if (!embedSurvived) showCameraMedia(camera)
+            }
         }
     }
 
