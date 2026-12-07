@@ -331,6 +331,31 @@
     return row;
   }
 
+  /**
+   * A pack that is switched on but has no camera under the current feed pill is
+   * dropped from the list. On its own that reads as "the pack is gone" — which
+   * is exactly how a still-only pack looks while LIVE is selected. This note is
+   * the one tap back to the packs that are being hidden.
+   */
+  function appendFilteredNote(packs, stats) {
+    if (!packs.length) return;
+    const foot = document.createElement('div');
+    foot.className = 'cam-foot';
+    const label =
+      packs.length === 1
+        ? '1 PACK HIDDEN BY ' + stats.type.toUpperCase()
+        : packs.length + ' PACKS HIDDEN BY ' + stats.type.toUpperCase();
+    foot.appendChild(document.createTextNode(label + '  '));
+    const reveal = document.createElement('button');
+    reveal.type = 'button';
+    reveal.className = 'cam-mini';
+    reveal.dataset.action = 'revealAll';
+    reveal.textContent = 'SHOW ALL';
+    reveal.title = packs.map((pack) => pack.label).join(', ');
+    foot.appendChild(reveal);
+    el.packList.appendChild(foot);
+  }
+
   function renderPacks(stats) {
     el.packList.textContent = '';
     el.packList.hidden = false;
@@ -340,7 +365,9 @@
     const needle = state.search.trim().toLowerCase();
     const narrow =
       stats.favoritesOnly || stats.type !== 'all' || !!stats.search || !!needle;
-    const list = packs.filter((pack) => {
+    // Scope is what the user picked explicitly: region, category, search. The
+    // feed pill is kept separate below so its effect can be reported.
+    const inScope = (pack) => {
       if (pack.total <= 0) return false;
       if (
         stats.region !== 'world' &&
@@ -350,22 +377,30 @@
         return false;
       }
       if (state.category !== 'all' && pack.category !== state.category) return false;
-      if (narrow && pack.on && pack.matching === 0) return false;
       if (needle && pack.matching === 0 && !pack.label.toLowerCase().includes(needle)) {
         return false;
       }
       return true;
-    });
+    };
+    const list = packs.filter(
+      (pack) => inScope(pack) && !(narrow && pack.on && pack.matching === 0),
+    );
+    const filteredOut =
+      stats.type === 'all' || stats.favoritesOnly
+        ? []
+        : packs.filter((pack) => inScope(pack) && pack.on && pack.matching === 0);
 
     if (!list.length) {
       const empty = document.createElement('div');
       empty.className = 'cam-foot';
       empty.textContent = 'NO PACKS MATCH THIS FILTER';
       el.packList.appendChild(empty);
+      appendFilteredNote(filteredOut, stats);
       return;
     }
 
     for (const pack of list) el.packList.appendChild(packRow(pack));
+    appendFilteredNote(filteredOut, stats);
     el.hint.textContent =
       (state.category === 'all' ? '' : state.category.toUpperCase() + ' ') +
       (stats.region === 'world' ? 'WORLD' : stats.region.toUpperCase());
@@ -402,6 +437,13 @@
   function handlePackClick(event) {
     const button = event.target.closest('button');
     if (!button) return;
+    // The "hidden by filter" note is not a pack row: it clears the feed pill.
+    if (button.dataset.action === 'revealAll') {
+      if (api().setCameraFilter) api().setCameraFilter('all');
+      state.feed = 'all';
+      queueRender();
+      return;
+    }
     const row = button.closest('.cam-pack');
     if (!row) return;
     const key = row.dataset.key;
