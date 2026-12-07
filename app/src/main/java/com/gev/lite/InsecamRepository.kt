@@ -553,7 +553,11 @@ class InsecamRepository(
                     name = o.getString("name"),
                     lat = o.getDouble("lat"),
                     lon = o.getDouble("lon"),
-                    streamUrl = o.getString("streamUrl"),
+                    // Files written before the escaping was understood still
+                    // carry `&amp;`, and the camera sees a parameter named
+                    // `amp;JpegCam`: clean on read so the fix lands without
+                    // waiting days for a re-crawl.
+                    streamUrl = cleanStreamUrl(o.getString("streamUrl")),
                     country = o.optString("country", ""),
                 )
             }
@@ -597,7 +601,7 @@ class InsecamRepository(
                         .put("name", e.name)
                         .put("lat", e.lat)
                         .put("lon", e.lon)
-                        .put("streamUrl", e.streamUrl)
+                        .put("streamUrl", cleanStreamUrl(e.streamUrl))
                         .put("country", e.country),
                 )
             }

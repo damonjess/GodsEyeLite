@@ -407,6 +407,11 @@ class MainActivity : Activity() {
         }
         io.execute {
             insecam.load { entries -> pushInsecamEntries(entries) }
+            // The last wave can land while a sweep is still running, and a wave
+            // that arrives after the final pass used to wait for the next launch.
+            // Ask once more now that the catalog has settled: ids with a verdict
+            // are skipped, so this costs only the stragglers.
+            probeInsecamHealth(insecamEntries)
             // Each stage above streams its own pins; this single push at the end
             // reconciles cameras whose name, stream or position changed.
             main.post { if (!isFinishing) pushCameras() }
@@ -439,8 +444,6 @@ class MainActivity : Activity() {
      */
     private fun pushInsecamEntries(entries: List<InsecamEntry>) {
         if (entries.isEmpty()) return
-        // Published before the probe is asked for, so a straggler sweep works
-        // from the most complete list the crawl has produced.
         // A camera the probe found dead stays off the globe even when the
         // directory lists it again: the verdict is cached for half a day, so an
         // interrupted prune cannot put a broken pin back on the next launch.

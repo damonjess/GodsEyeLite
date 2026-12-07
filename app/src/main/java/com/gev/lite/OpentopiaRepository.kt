@@ -94,19 +94,22 @@ class OpentopiaRepository(private val cacheDir: File) {
     fun load(forceRefresh: Boolean = false, onUpdate: (List<CctvCamera>) -> Unit = {}): List<CctvCamera> {
         val now = System.currentTimeMillis()
         val cached = readCache()
-        if (cached != null && cached.cameras.isNotEmpty()) {
-            Log.i(TAG, "loaded ${cached.cameras.size} cached cameras")
-            onUpdate(placeOnGlobe(cached.cameras))
+        // Placed once: the callback and the return value are the same list, and
+        // rebuilding it twice logged the drop count twice on every launch.
+        val placedCache = cached?.cameras?.takeIf { it.isNotEmpty() }?.let(::placeOnGlobe)
+        if (placedCache != null) {
+            Log.i(TAG, "loaded ${cached!!.cameras.size} cached cameras")
+            onUpdate(placedCache)
         }
 
-        val fresh = !forceRefresh && cached != null && cached.cameras.isNotEmpty() &&
-            now - cached.atMs < CATALOG_INTERVAL_MS
-        if (fresh) return placeOnGlobe(cached!!.cameras)
+        val fresh = !forceRefresh && placedCache != null &&
+            now - cached!!.atMs < CATALOG_INTERVAL_MS
+        if (fresh) return placedCache!!
 
         val crawled = crawl()
         if (crawled.isEmpty()) {
             Log.w(TAG, "crawl produced nothing; keeping the cached catalog")
-            return placeOnGlobe(cached?.cameras.orEmpty())
+            return placedCache.orEmpty()
         }
         writeCache(crawled, now)
         val placed = placeOnGlobe(crawled)

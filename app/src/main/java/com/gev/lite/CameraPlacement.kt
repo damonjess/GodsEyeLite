@@ -19,8 +19,9 @@ import java.util.Locale
  * cities its cameras claim:
  *
  *  - most of them agree on one city: the point is that city's IP block. Keep
- *    that city's cameras (and any with no city at all) and drop the rest, which
- *    are somewhere else entirely;
+ *    that city's cameras and drop the rest, which are somewhere else entirely.
+ *    A camera whose name carries no city keeps the point as well — it cannot
+ *    argue with the majority — though it does count towards the share;
  *  - they name many different cities: the point is a country or regional
  *    default, so it locates nobody. Drop all of them.
  *
